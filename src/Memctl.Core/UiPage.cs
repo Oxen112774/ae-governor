@@ -7,6 +7,9 @@ namespace memctl.Core;
 /// 页面只做两件事：把 /api/state 的数字画出来，以及在浏览器里重算预算。
 /// 预算公式必须与 Core 的 Budget 逐行对应——系数一旦两处不一致，
 /// 面板和命令行就会给出不同结论，那比没有面板更糟。
+///
+/// 视觉上刻意保持朴素：白底、系统字体、低饱和强调色、单一纵向流。
+/// 这类面板用户是「扫一眼确认状态」，元素越少越快，不需要装饰。
 /// </summary>
 public static class UiPage
 {
@@ -19,96 +22,141 @@ public static class UiPage
 <title>memctl · 本机面板</title>
 <style>
   :root{
-    --bg:#06080b; --panel:#0b0f14; --line:#1b2330; --line2:#243040;
-    --dim:#66788c; --fg:#c6d4e2; --cyan:#2fd6c3; --green:#5cd97a;
-    --amber:#e2a53c; --red:#ef5b5b; --violet:#9a8cff;
+    --bg:#f2f4f7; --card:#ffffff; --line:#e3e6ea; --line2:#eef0f3;
+    --fg:#22262b; --dim:#6b7280; --mute:#9aa3ad;
+    --blue:#3b82f6; --blue-soft:#eff5ff;
+    --green:#18a058; --green-soft:#eefaf3;
+    --amber:#c77c12; --amber-soft:#fdf6e9;
+    --red:#d94a4a; --red-soft:#fdf0f0;
   }
   *{box-sizing:border-box}
   html,body{margin:0;background:var(--bg);color:var(--fg);
-    font-family:"Cascadia Mono","JetBrains Mono",Consolas,"Microsoft YaHei UI",monospace;
-    font-size:13px;line-height:1.55;-webkit-font-smoothing:antialiased}
-  header{display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;
-    padding:13px 18px;border-bottom:1px solid var(--line);background:#070a0e;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",
+      "PingFang SC","Hiragino Sans GB",sans-serif;
+    font-size:13.5px;line-height:1.62;-webkit-font-smoothing:antialiased}
+  body{padding:0 0 48px}
+
+  header{background:var(--card);border-bottom:1px solid var(--line);
     position:sticky;top:0;z-index:6}
-  header h1{margin:0;font-size:13px;letter-spacing:.18em;color:var(--cyan);font-weight:600}
-  header .meta{color:var(--dim);font-size:11.5px}
-  header .src{margin-left:auto;color:var(--dim);font-size:11px;
-    border:1px solid var(--line2);padding:1px 8px;border-radius:2px;white-space:nowrap}
-  main{display:grid;grid-template-columns:1fr;gap:12px;padding:14px 18px 40px}
-  @media (min-width:1060px){
-    main{grid-template-columns:1fr 1fr}
-    .span2{grid-column:1 / -1}
-  }
-  .card{border:1px solid var(--line);background:var(--panel);border-radius:3px;padding:12px 14px}
-  .card > h2{margin:0 0 10px;font-size:11px;letter-spacing:.2em;color:var(--dim);
-    font-weight:600;text-transform:uppercase}
-  .bar{height:8px;background:#111821;border:1px solid #1a222d;border-radius:1px;overflow:hidden}
-  .bar > i{display:block;height:100%;width:0;background:var(--cyan);transition:width .35s ease}
+  .hwrap{max-width:880px;margin:0 auto;padding:14px 24px;
+    display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .hwrap h1{margin:0;font-size:15px;font-weight:600;letter-spacing:0}
+  .hwrap h1 span{color:var(--mute);font-weight:400;font-size:13.5px;margin-left:6px}
+  .hmeta{margin-left:auto;display:flex;align-items:center;gap:14px;
+    color:var(--mute);font-size:12.5px}
+  .hmeta b{font-weight:400;color:var(--dim)}
+
+  main{max-width:880px;margin:0 auto;padding:20px 24px 0;
+    display:flex;flex-direction:column;gap:14px}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;
+    padding:18px 20px;box-shadow:0 1px 3px rgba(16,24,40,.06)}
+  .card > h2{margin:0 0 14px;font-size:13px;font-weight:600;color:var(--fg)}
+  .card > h2 .sub{font-weight:400;color:var(--mute);margin-left:8px;font-size:12.5px}
+
+  .barline{margin-bottom:14px}
+  .barline:last-of-type{margin-bottom:12px}
+  .barline .row{display:flex;justify-content:space-between;align-items:baseline;
+    gap:10px;margin-bottom:6px;font-size:13px}
+  .barline .row span{color:var(--dim)}
+  .barline .row b{font-weight:500;color:var(--fg);font-variant-numeric:tabular-nums}
+  .bar{height:6px;background:var(--line2);border-radius:99px;overflow:hidden}
+  .bar > i{display:block;height:100%;width:0;background:var(--blue);
+    border-radius:99px;transition:width .4s ease}
   .bar.hot > i{background:var(--red)}
-  .barline{margin-bottom:10px}
-  .barline .row{display:flex;justify-content:space-between;gap:8px;color:var(--dim);font-size:11.5px;margin-bottom:3px}
-  .barline .row b{color:var(--fg);font-weight:500}
-  .phase{font-size:20px;letter-spacing:.06em;margin:2px 0 6px;font-weight:600}
-  .phase.idle{color:#8a99a8}
-  .phase.launching{color:var(--amber)}
-  .phase.steady{color:var(--green)}
-  .phase.caching{color:var(--cyan)}
-  .phase.rendering{color:var(--red)}
-  .why{color:var(--dim);font-size:12px}
-  dl.kv{display:grid;grid-template-columns:96px 1fr;gap:3px 10px;margin:0}
-  dl.kv dt{color:var(--dim);font-size:12px}
-  dl.kv dd{margin:0;word-break:break-all;font-size:12.5px}
-  .muted{color:var(--dim)}
-  .hint{border:1px dashed var(--line2);padding:10px 12px;color:var(--dim);font-size:12px}
-  .hint code{color:var(--cyan);background:#0d141b;padding:1px 5px;border-radius:2px}
+
+  .kv{display:grid;grid-template-columns:88px 1fr;gap:7px 14px;margin:0}
+  .kv dt{color:var(--mute);font-size:12.5px}
+  .kv dd{margin:0;word-break:break-all;font-variant-numeric:tabular-nums}
+
+  .phaseRow{display:flex;align-items:center;gap:9px;margin-bottom:6px}
+  .dot{width:8px;height:8px;border-radius:99px;background:var(--mute);flex:0 0 auto}
+  .dot.idle{background:var(--mute)}
+  .dot.launching{background:var(--amber)}
+  .dot.steady{background:var(--green)}
+  .dot.caching{background:var(--blue)}
+  .dot.rendering{background:var(--red)}
+  .phase{font-size:16px;font-weight:600;letter-spacing:0}
+  .why{color:var(--dim);font-size:12.5px}
+
   ul.list{margin:0;padding:0;list-style:none}
-  ul.list li{display:flex;gap:8px;padding:6px 0;border-bottom:1px solid #131a23;font-size:12.5px}
-  ul.list li:last-child{border-bottom:none}
-  ul.list li .txt{flex:1}
-  ul.list li .txt em{display:block;color:var(--dim);font-style:normal;font-size:11.5px}
-  .badge{flex:0 0 auto;font-size:10.5px;letter-spacing:.06em;padding:1px 6px;height:16px;
-    border-radius:2px;border:1px solid var(--line2);color:var(--dim);margin-top:2px}
-  .badge.Fatal{color:var(--red);border-color:#5a2626;background:#1a0d0d}
-  .badge.Warn{color:var(--amber);border-color:#54411c;background:#161006}
-  .badge.Info{color:var(--cyan);border-color:#1c4742;background:#081514}
-  .badge.Ok{color:var(--green);border-color:#1f4730;background:#08150d}
-  .calc{display:flex;flex-wrap:wrap;gap:10px 16px;margin-bottom:12px}
-  .calc label{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--dim)}
-  .calc select,.calc input{background:#0e141c;color:var(--fg);border:1px solid var(--line2);
-    border-radius:2px;padding:4px 6px;font-family:inherit;font-size:12.5px;min-width:120px}
-  .calc input{min-width:88px}
-  .calc select:focus,.calc input:focus{outline:none;border-color:var(--cyan)}
-  .bout{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px;font-size:12.5px}
-  .bout div span{color:var(--dim)}
-  .bout .wide{grid-column:1 / -1}
-  .verdict{font-size:15px;font-weight:600;letter-spacing:.05em}
+  ul.list li{display:flex;gap:10px;padding:9px 0;border-bottom:1px solid var(--line2)}
+  ul.list li:last-child{border-bottom:none;padding-bottom:0}
+  ul.list li:first-child{padding-top:0}
+  ul.list li .txt{flex:1;min-width:0}
+  ul.list li .txt em{display:block;color:var(--dim);font-style:normal;font-size:12.5px;margin-top:2px}
+
+  .badge{flex:0 0 auto;font-size:12px;padding:1px 8px;height:20px;line-height:18px;
+    border-radius:99px;background:var(--line2);color:var(--dim);margin-top:1px}
+  .badge.Fatal{background:var(--red-soft);color:var(--red)}
+  .badge.Warn{background:var(--amber-soft);color:var(--amber)}
+  .badge.Info{background:var(--blue-soft);color:var(--blue)}
+  .badge.Ok{background:var(--green-soft);color:var(--green)}
+
+  .calc{display:flex;flex-wrap:wrap;gap:14px 18px;margin-bottom:16px}
+  .calc label{display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:var(--dim)}
+  .calc select,.calc input{background:#fff;color:var(--fg);border:1px solid #dcdfe3;
+    border-radius:7px;padding:6px 10px;font-family:inherit;font-size:13px;min-width:132px}
+  .calc input{min-width:96px}
+  .calc select:focus,.calc input:focus{outline:none;border-color:var(--blue);
+    box-shadow:0 0 0 3px rgba(59,130,246,.12)}
+
+  .bout{display:grid;grid-template-columns:repeat(2,1fr);gap:10px 22px;font-size:13px}
+  .bout div{display:flex;justify-content:space-between;gap:10px;
+    padding-bottom:8px;border-bottom:1px solid var(--line2)}
+  .bout div span{color:var(--mute)}
+  .bout div b{font-weight:500;font-variant-numeric:tabular-nums;text-align:right}
+  .bout .wide{grid-column:1 / -1;display:block;border-bottom:none;padding-bottom:0;
+    color:var(--dim);font-size:12.5px}
+  .verdict{font-weight:600}
   .verdict.bad{color:var(--red)}
   .verdict.tight{color:var(--amber)}
   .verdict.ok{color:var(--green)}
-  .verdict.good{color:var(--cyan)}
-  .srcnote{margin-top:12px;padding-top:8px;border-top:1px solid #131a23;
-    color:var(--dim);font-size:11px;display:flex;justify-content:space-between;gap:8px}
-  ol.advice{margin:0;padding-left:20px}
-  ol.advice li{padding:3px 0;font-size:12.5px}
-  ol.advice li::marker{color:var(--cyan)}
+  .verdict.good{color:var(--blue)}
+
+  .srcnote{margin-top:14px;padding-top:12px;border-top:1px solid var(--line2);
+    color:var(--mute);font-size:12px;display:flex;justify-content:space-between;
+    gap:10px;flex-wrap:wrap}
+
+  ol.advice{margin:0;padding-left:18px;color:var(--fg)}
+  ol.advice li{padding:4px 0}
+  ol.advice li::marker{color:var(--mute)}
+
+  .hint{background:#fbfbfc;border:1px solid var(--line);border-radius:8px;
+    padding:12px 14px;color:var(--dim);font-size:12.5px;margin-top:4px}
+  .hint code{background:var(--line2);color:var(--fg);padding:1px 6px;border-radius:5px;
+    font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  .muted{color:var(--mute)}
+
   #down{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
-    background:rgba(4,6,9,.88);z-index:20;flex-direction:column;gap:10px;text-align:center;padding:24px}
-  #down strong{color:var(--red);font-size:20px;letter-spacing:.14em}
-  #down span{color:var(--dim);font-size:12px;max-width:520px}
-  body.offline main{filter:grayscale(1) opacity(.35)}
+    background:rgba(246,247,249,.94);z-index:20;flex-direction:column;gap:8px;
+    text-align:center;padding:24px}
+  #down strong{color:var(--fg);font-size:16px;font-weight:600}
+  #down span{color:var(--dim);font-size:12.5px;max-width:520px;line-height:1.7}
+  body.offline main{opacity:.35}
+
+  @media (max-width:640px){
+    .hwrap,main{padding-left:16px;padding-right:16px}
+    .bout{grid-template-columns:1fr}
+    .kv{grid-template-columns:80px 1fr}
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>MEMCTL · 本机监控</h1>
-  <span class="meta" id="clock">…</span>
-  <span class="meta" id="host"></span>
-  <span class="src">与 memctl budget 同源 · 每秒刷新</span>
+  <div class="hwrap">
+    <h1>memctl<span>本机面板</span></h1>
+    <div class="hmeta">
+      <b id="clock">…</b>
+      <b id="host"></b>
+      <span>每秒刷新</span>
+    </div>
+  </div>
 </header>
 
 <main>
   <section class="card" id="card-mem">
-    <h2>内存</h2>
+    <h2>内存 <span class="sub" id="memIntent"></span></h2>
     <div class="barline">
       <div class="row"><span>物理内存</span><b id="physTxt">—</b></div>
       <div class="bar" id="physBar"><i></i></div>
@@ -120,13 +168,15 @@ public static class UiPage
     <dl class="kv">
       <dt>可用物理</dt><dd id="memAvail">—</dd>
       <dt>提交余量</dt><dd id="memFree">—</dd>
-      <dt>意图</dt><dd id="memIntent">—</dd>
     </dl>
   </section>
 
   <section class="card" id="card-phase">
-    <h2>阶段</h2>
-    <div class="phase idle" id="phaseText">读取中…</div>
+    <h2>当前阶段</h2>
+    <div class="phaseRow">
+      <span class="dot idle" id="phaseDot"></span>
+      <span class="phase" id="phaseText">读取中…</span>
+    </div>
     <div class="why" id="phaseWhy">—</div>
   </section>
 
@@ -136,31 +186,27 @@ public static class UiPage
       <dl class="kv">
         <dt>版本</dt><dd id="aeVersion">—</dd>
         <dt>进程</dt><dd id="aeProcs">—</dd>
-        <dt>常驻</dt><dd id="aeWs">—</dd>
-        <dt>私有</dt><dd id="aePriv">—</dd>
+        <dt>常驻内存</dt><dd id="aeWs">—</dd>
+        <dt>私有内存</dt><dd id="aePriv">—</dd>
         <dt>并发渲染</dt><dd id="aeMfr">—</dd>
         <dt>磁盘缓存</dt><dd id="aeCache">—</dd>
         <dt>安装目录</dt><dd id="aeInstall">—</dd>
       </dl>
     </div>
     <div class="hint" id="aeHint" style="display:none">
-      未检测到 AE。<br>
-      如果它装在非默认目录（绿色版/特殊版本），请用 <code>memctl detect</code> 扫描一遍，
-      再用 <code>memctl config --ae-root &lt;路径&gt;</code> 指定安装根目录。
+      未检测到 AE。如果它装在非默认目录（绿色版或特殊版本），先运行
+      <code>memctl detect</code> 扫描，再用 <code>memctl config --ae-root &lt;路径&gt;</code> 指定安装根目录。
     </div>
   </section>
 
   <section class="card" id="card-guard">
-    <h2>体检</h2>
-    <dl class="kv" style="margin-bottom:10px">
-      <dt>结论</dt><dd id="guardConc">—</dd>
-      <dt>等级</dt><dd id="guardCounts" class="muted">—</dd>
-    </dl>
+    <h2>崩溃与稳定性体检 <span class="sub" id="guardCounts"></span></h2>
+    <div class="why" id="guardConc" style="margin-bottom:12px">—</div>
     <ul class="list" id="guardList"></ul>
   </section>
 
-  <section class="card span2" id="card-budget">
-    <h2>预算计算器</h2>
+  <section class="card" id="card-budget">
+    <h2>内存预算</h2>
     <div class="calc">
       <label>分辨率
         <select id="res"></select>
@@ -177,29 +223,29 @@ public static class UiPage
       </label>
     </div>
     <div class="bout" id="bout">
-      <div><span>单帧体积</span> <b id="bFrame">—</b></div>
-      <div><span>可缓存</span> <b id="bSecs">—</b></div>
-      <div><span>可用内存</span> <b id="bAvail">—</b></div>
-      <div><span>建议预览</span> <b id="bDiv">—</b></div>
-      <div><span>建议并发</span> <b id="bFrames">—</b></div>
-      <div><span>评估</span> <b class="verdict" id="bVerdict">—</b></div>
-      <div class="wide muted" id="bNote"></div>
+      <div><span>单帧体积</span><b id="bFrame">—</b></div>
+      <div><span>可缓存</span><b id="bSecs">—</b></div>
+      <div><span>可用内存</span><b id="bAvail">—</b></div>
+      <div><span>建议预览</span><b id="bDiv">—</b></div>
+      <div><span>建议并发</span><b id="bFrames">—</b></div>
+      <div><span>评估</span><b class="verdict" id="bVerdict">—</b></div>
+      <div class="wide" id="bNote"></div>
     </div>
     <div class="srcnote">
-      <span>单帧 = 宽 × 高 × 位深字节数（精确）；可缓存秒数是量级估算。</span>
+      <span>单帧 = 宽 × 高 × 位深字节数（精确）；可缓存秒数是量级估算</span>
       <span>与 memctl budget 同源</span>
     </div>
   </section>
 
-  <section class="card span2" id="card-advice">
-    <h2>建议（按收益排序）</h2>
+  <section class="card" id="card-advice">
+    <h2>建议</h2>
     <ol class="advice" id="adviceList"><li class="muted">—</li></ol>
   </section>
 </main>
 
 <div id="down">
-  <strong>服务已停止</strong>
-  <span id="err">面板后台没有响应。重新在终端执行 <code>memctl ui</code> 即可恢复。</span>
+  <strong>面板后台已停止</strong>
+  <span id="err">没有收到响应。重新在终端执行 memctl ui 即可恢复。</span>
 </div>
 
 <script>
@@ -262,14 +308,14 @@ public static class UiPage
       var box = document.createElement("span");
       box.className = "txt";
       var t = document.createElement("span");
-      t.textContent = it.title + (it.fix ? "  · 可自动修复" : "");
+      t.textContent = it.title + (it.fix ? "（可自动修复）" : "");
       box.appendChild(t);
       var a = document.createElement("em");
       a.textContent = it.actual;
       box.appendChild(a);
       if (it.advice){
         var ad = document.createElement("em");
-        ad.textContent = "建议　" + it.advice;
+        ad.textContent = "建议 " + it.advice;
         box.appendChild(ad);
       }
       li.appendChild(box);
@@ -352,8 +398,8 @@ public static class UiPage
     v.className = "verdict " + (b.verdict === "严重超预算" ? "bad" : b.verdict === "吃紧" ? "tight" : b.verdict === "可用" ? "ok" : "good");
 
     var over = b.secs < 8;
-    $("bFrame").style.color = over ? "#ef5b5b" : "";
-    $("bSecs").style.color = over ? "#ef5b5b" : "";
+    $("bFrame").style.color = over ? "#d94a4a" : "";
+    $("bSecs").style.color = over ? "#d94a4a" : "";
 
     txt("bNote", over
       ? "这一档连 8 秒预览缓存都放不下。至少把并发压到 " + b.f + " 路，并考虑改成 1/" + Math.max(b.div, 2) + " 预览分辨率或降回 8bpc。"
@@ -368,18 +414,21 @@ public static class UiPage
 
     var m = d.mem;
     setBar("physBar", m.physPct, m.physPct >= 90,
-      m.usedGB.toFixed(1) + " / " + m.totalGB.toFixed(1) + " GB · " + m.physPct.toFixed(1) + "%");
+      m.usedGB.toFixed(1) + " / " + m.totalGB.toFixed(1) + " GB · " + m.physPct.toFixed(0) + "%");
     setBar("commitBar", m.commitPct, m.commitPct >= 90,
-      m.commitUsedGB.toFixed(1) + " / " + m.commitLimitGB.toFixed(1) + " GB · " + m.commitPct.toFixed(1) + "%");
+      m.commitUsedGB.toFixed(1) + " / " + m.commitLimitGB.toFixed(1) + " GB · " + m.commitPct.toFixed(0) + "%");
     txt("memAvail", m.availGB.toFixed(2) + " GB");
     txt("memFree", m.commitFreeGB.toFixed(2) + " GB" + (m.commitPct >= 90 ? "　提交已过 90%，随时可能杀进程" : ""));
     txt("memIntent", d.phase.intent);
 
     var p = d.phase;
     var pe = $("phaseText");
-    pe.textContent = p.text;
-    pe.className = "phase " + p.key;
-    txt("phaseWhy", p.editor ? ("对象 " + p.editor + " · " + p.why) : p.why);
+    // 阶段是按内存行为判的，可能落在别的剪辑软件上（比如剪映在渲染）。
+    // 不是 AfterFX 时把对象写进标题，否则用户会以为是 AE 在渲染。
+    var isAe = p.editor && p.editor.toLowerCase() === "afterfx";
+    pe.textContent = (p.editor && !isAe) ? (p.text + "（" + p.editor + "）") : p.text;
+    $("phaseDot").className = "dot " + p.key;
+    txt("phaseWhy", (isAe ? "对象 AfterFX · " : "") + p.why);
 
     var ae = d.ae;
     txt("aeVersion", ae.found ? ("AE " + (ae.version || "版本未知")) : "未检测到");
@@ -408,7 +457,7 @@ public static class UiPage
       render(d);
     } catch (e) {
       // 后台没了就明说，别留一个停住的页面让人以为数据还在更新
-      setDown(true, "面板后台没有响应（" + (e && e.message ? e.message : e) + "）。重新在终端执行 memctl ui 即可恢复。");
+      setDown(true, "没有收到响应（" + (e && e.message ? e.message : e) + "）。重新在终端执行 memctl ui 即可恢复。");
     } finally {
       clearTimeout(timer);
       timer = setTimeout(tick, 1000);
