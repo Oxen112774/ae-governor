@@ -65,8 +65,6 @@ internal static class Program
                     return CmdApply(flags);
                 case "undo":
                     return CmdUndo(flags);
-                case "ui":
-                    return CmdUi(flags);
                 case "detect":
                     return CmdDetect();
                 case "config":
@@ -115,7 +113,7 @@ internal static class Program
         Console.WriteLine("  memctl apply [选项]           写入系统级调整");
         Console.WriteLine("     --temp / --pagefile / --priority / --autostart / --all");
         Console.WriteLine("  memctl undo  [选项]           撤销上面的调整");
-        Console.WriteLine("  memctl ui [--no-open]         本机可视化面板（只监听 127.0.0.1，自动开浏览器）");
+        Console.WriteLine("  memctl-tray --panel          直接打开桌面面板（不带参数则只驻留托盘）");
         Console.WriteLine("  memctl detect                 扫固定磁盘找 AfterFX.exe 与偏好目录候选");
         Console.WriteLine("  memctl config                 打印当前安装/偏好路径与来源");
         Console.WriteLine("     --ae-root <路径>           追加 AE 安装根目录（特殊版本装在别处时用）");
@@ -607,46 +605,7 @@ internal static class Program
         return 0;
     }
 
-    // ── 面板 / 路径 / 诊断 ────────────────────────────────────────
-
-    /// <summary>
-    /// 本机面板。前台常驻直到 Ctrl+C——面板的采样线程跟着这个进程活，
-    /// 一按 Ctrl+C 就关监听，不会留下一个还在吃采样开销的孤儿。
-    /// </summary>
-    private static int CmdUi(HashSet<string> flags)
-    {
-        UiServer server = UiServer.TryStart(_cfg, out string error);
-        if (server == null)
-        {
-            Console.ForegroundColor = ConsoleColor.Red;
-            Console.WriteLine(error);
-            Console.ResetColor();
-            return 1;
-        }
-
-        Console.WriteLine();
-        Report.Report.Head("本机面板");
-        Report.Report.Rule();
-        Console.WriteLine("  地址   " + server.Url);
-        Console.WriteLine("  监听   127.0.0.1:" + server.Port + "   只对本机开放，局域网访问不到");
-        Console.WriteLine("  退出   Ctrl+C");
-        Report.Report.Rule();
-
-        if (!flags.Contains("no-open"))
-            Console.WriteLine(UiServer.OpenBrowser(server.Url)
-                ? "  已在默认浏览器打开。"
-                : "  没能自动打开浏览器，请手动访问上面的地址。");
-        Console.WriteLine();
-
-        Log.Write(_cfg.LogPath, "ui " + server.Url);
-
-        while (!_stop) Thread.Sleep(200);
-
-        server.Stop();
-        Log.Write(_cfg.LogPath, "ui 已停止");
-        Console.WriteLine("  面板已停止。");
-        return 0;
-    }
+    // ── 路径 / 诊断 ──────────────────────────────────────────────
 
     private static int CmdDetect()
     {

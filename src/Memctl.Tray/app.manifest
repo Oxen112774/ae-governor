@@ -1,4 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
   <assemblyIdentity version="1.0.0.0" name="memctl.tray" />
+
+  <!--
+    高 DPI 必须在清单里声明，而不是只靠 Application.SetHighDpiMode：
+    进程启动到运行时调用之间已经创建过窗口时，系统会先按 96 DPI 建好窗口，
+    结果是"字体按 125% 画、布局按 100% 排"，中文直接挤成两行（本机实测）。
+    这里声明 permonitorv2，让系统从一开始就按真实 DPI 建窗口。
+  -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">permonitorv2</dpiAwareness>
+    </windowsSettings>
+  </application>
 </assembly>

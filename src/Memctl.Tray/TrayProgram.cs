@@ -10,16 +10,51 @@ namespace memctl.tray;
 
 internal static class TrayProgram
 {
+    /// <summary>已经在跑的那个实例监听的事件名。第二个实例只负责叫它把面板亮出来。</summary>
+    internal const string ShowPanelEventName = "memctl.tray.showpanel";
+
+    /// <summary>带这个参数启动时，驻留托盘后立刻把面板打开，方便做快捷方式与自动化验证。</summary>
+    private const string PanelArg = "--panel";
+
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        bool wantPanel = args != null &&
+                         args.Any(a => string.Equals(a, PanelArg, StringComparison.OrdinalIgnoreCase));
+
         using Mutex single = new Mutex(true, "memctl.tray.single", out bool first);
-        if (!first) return;
+        if (!first)
+        {
+            // 已经有实例在跑：不能开第二个托盘图标（会出现两个圆点、两份采样），
+            // 也不能一声不响地退出——用户双击本来就期望"把面板叫出来"。
+            // 用命名事件把请求转给那个实例，然后自己退出。
+            RequestShowPanel();
+            return;
+        }
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        // 高 DPI 必须显式声明，否则高分屏上整个窗口按位图拉伸，文字发虚
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-        Application.Run(new TrayContext());
+        Application.Run(new TrayContext(wantPanel));
+    }
+
+    private static void RequestShowPanel()
+    {
+        // 对方可能正好在启动过程中还没建好事件，所以重试几次而不是一撞就走
+        for (int i = 0; i < 20; i++)
+        {
+            try
+            {
+                using EventWaitHandle ev = EventWaitHandle.OpenExisting(ShowPanelEventName);
+                ev.Set();
+                return;
+            }
+            catch
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 }
 
@@ -50,8 +85,15 @@ internal sealed class TrayContext : ApplicationContext
     private volatile bool _running = true;
     private DateTime _lastAlert = DateTime.MinValue;
     private StatusForm _statusForm;
-    /// <summary>面板服务。第一次点「打开面板」时启动，之后只开浏览器，不再起第二个监听。</summary>
-    private UiServer _panel;
+
+    /// <summary>桌面面板。全进程只允许有一个，关掉窗口只是隐藏，不销毁。</summary>
+    private PanelForm _panel;
+
+    /// <summary>托盘退出时唤醒事件等待线程。默认状态就是"已经退出"，免得线程空等。</summary>
+    private readonly EventWaitHandle _showEvent;
+
+    /// <summary>"把面板叫出来"的请求。别的进程或本进程都能置位，UI 线程在 Refresh 里消费。</summary>
+    private volatile bool _showPanel;
 
     /// <summary>未响应计数与"同一次卡死只提示一次"的状态。</summary>
     private readonly HungWatcher _hung = new();
@@ -73,7 +115,7 @@ internal sealed class TrayContext : ApplicationContext
     private volatile string _pendingText;
     private volatile ToolTipIcon _pendingIcon;
 
-    public TrayContext()
+    public TrayContext(bool openPanelNow)
     {
         _cfg = Config.Load();
         Native.EnablePrivileges();
@@ -82,6 +124,11 @@ internal sealed class TrayContext : ApplicationContext
         BuildIcons();
         _menu = new ContextMenuStrip();
 
+        // 面板放在第一项：托盘图标的主要用途就是"点开看一眼"，
+        // 之前的实现是去起一个本地 HTTP 服务再拉浏览器，代价和收益完全不成比例。
+        _menu.Items.Add(Item("打开面板", OpenPanel));
+        _menu.Items.Add(new ToolStripSeparator());
+
         _header = new ToolStripMenuItem("正在读取…") { Enabled = false };
         _sub = new ToolStripMenuItem("") { Enabled = false };
         _menu.Items.Add(_header);
@@ -89,7 +136,6 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
 
         _menu.Items.Add(Item("查看状态", () => OpenStatus()));
-        _menu.Items.Add(Item("打开面板", OpenPanel));
         _menu.Items.Add(Item("立即回收一轮", TrimNow));
         _menu.Items.Add(Item("渲染前预检", RunPreflight));
 
@@ -126,6 +172,12 @@ internal sealed class TrayContext : ApplicationContext
                 ContextMenuStrip = _menu
             };
             icon.DoubleClick += (_, _) => OpenStatus();
+            // 左键单击直接开面板：托盘图标最容易触发的动作就是"点一下"，
+            // 让它等于打开面板而不是弹菜单，才像个桌面小软件。
+            icon.MouseClick += (_, e) =>
+            {
+                if (e.Button == MouseButtons.Left) OpenPanel();
+            };
             icon.Visible = true;
         }
         catch (Exception ex)
@@ -146,16 +198,58 @@ internal sealed class TrayContext : ApplicationContext
 
         SyncIntentMenu();
 
+        // 命名事件：别的进程（第二次启动 memctl-tray、或快捷方式带 --panel）
+        // 靠它把"打开面板"这个请求递进来。窗口句柄会在面板隐藏/重建后失效，
+        // 事件名则是稳定的，所以选事件而不是 FindWindow。
+        try
+        {
+            _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, TrayProgram.ShowPanelEventName);
+            Thread waiter = new Thread(WatchShowRequests)
+            {
+                IsBackground = true,
+                Name = "memctl-show-panel"
+            };
+            waiter.Start();
+        }
+        catch (Exception ex)
+        {
+            // 拿不到事件只影响"另一个进程叫面板"，托盘本身照常工作
+            Log.Write(_cfg.LogPath, "tray 面板事件创建失败：" + ex.Message);
+            _showEvent = null;
+        }
+
         // 只弹这一次：托盘图标本身没有存在感（还可能被折叠进溢出区），
         // 不说一句用户不会知道自己到底装上没有。
         try
         {
-            _icon.ShowBalloonTip(6000, "memctl 已在托盘运行", "右键圆点打开菜单", ToolTipIcon.Info);
+            _icon.ShowBalloonTip(6000, "memctl 已在托盘运行", "左键打开面板，右键打开菜单", ToolTipIcon.Info);
             Log.Write(_cfg.LogPath, "tray 已驻留托盘");
         }
         catch (Exception ex)
         {
             Log.Write(_cfg.LogPath, "tray 启动气泡失败：" + ex.Message);
+        }
+
+        // 带 --panel 启动时直接把面板打开，省掉一次点击
+        if (openPanelNow) OpenPanel();
+    }
+
+    /// <summary>
+    /// 等别的进程来叫面板。这里只置一个标志，真正的窗口操作留给 UI 线程的刷新循环——
+    /// NotifyIcon 和窗体都不是线程安全的，跨线程直接 Show 会偶发死锁。
+    /// </summary>
+    private void WatchShowRequests()
+    {
+        while (_running)
+        {
+            try
+            {
+                if (_showEvent == null) return;
+                if (!_showEvent.WaitOne(500)) continue;
+            }
+            catch { return; }
+
+            _showPanel = true;
         }
     }
 
@@ -329,6 +423,14 @@ internal sealed class TrayContext : ApplicationContext
     {
         FlushBalloon();
 
+        // 别的进程举过"打开面板"的牌子。放在这个 UI 线程定时器里消费，
+        // 是为了让所有窗口操作都发生在同一个线程上。
+        if (_showPanel)
+        {
+            _showPanel = false;
+            OpenPanel();
+        }
+
         Outcome o;
         string err;
         lock (_gate) { o = _last; err = _error; }
@@ -423,30 +525,33 @@ internal sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>
-    /// 打开本机面板。启动逻辑与 `memctl ui` 共用 UiServer.TryStart，
-    /// 不在托盘里复制一份端口顺延和绑定代码——两份迟早会有一份不对。
+    /// 打开桌面面板。窗体自己管自己的刷新定时器与数据来源，
+    /// 托盘这边只保证一件事：同一时刻只有一个面板。
     /// </summary>
     private void OpenPanel()
     {
         try
         {
-            if (_panel == null)
+            if (_panel != null && !_panel.IsDisposed)
             {
-                _panel = UiServer.TryStart(_cfg, out string error);
-                if (_panel == null)
-                {
-                    Log.Write(_cfg.LogPath, "tray 面板启动失败：" + error);
-                    MessageBox.Show(error, "面板没能启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                Log.Write(_cfg.LogPath, "tray 面板 " + _panel.Url);
+                if (!_panel.Visible) _panel.Show();
+                if (_panel.WindowState == FormWindowState.Minimized)
+                    _panel.WindowState = FormWindowState.Normal;
+                _panel.Activate();
+                _panel.BringToFront();
+                return;
             }
-            UiServer.OpenBrowser(_panel.Url);
+
+            _panel = new PanelForm(_cfg, Latest);
+            _panel.Disposed += (_, _) => _panel = null;
+            _panel.Show();
+            _panel.Activate();
+            Log.Write(_cfg.LogPath, "tray 打开面板");
         }
         catch (Exception ex)
         {
             Log.Write(_cfg.LogPath, "tray 面板异常：" + ex.Message);
-            MessageBox.Show(ex.Message, "面板没能启动", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(ex.Message, "面板没能打开", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -463,7 +568,7 @@ internal sealed class TrayContext : ApplicationContext
         {
             MessageBox.Show(message + Environment.NewLine + Environment.NewLine +
                 "日志已写入：" + _cfg.LogPath + Environment.NewLine +
-                "需要看实时读数可以直接用 memctl ui 或 memctl watch。",
+                "需要看实时读数可以直接跑 memctl-tray --panel 或 memctl watch。",
                 "memctl 未能驻留托盘", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         catch { }
@@ -592,7 +697,8 @@ internal sealed class TrayContext : ApplicationContext
     {
         _running = false;
         _ui.Stop();
-        try { _panel?.Stop(); } catch { }
+        try { _panel?.Dispose(); } catch { }
+        try { _showEvent?.Dispose(); } catch { }
         _icon.Visible = false;
         _icon.Dispose();
         ExitThread();

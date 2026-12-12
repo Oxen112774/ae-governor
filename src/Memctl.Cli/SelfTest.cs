@@ -169,16 +169,18 @@ public static class SelfTest
             Guard.IsAutoSaveRisky(0) && Guard.IsAutoSaveRisky(30) && !Guard.IsAutoSaveRisky(10));
 
         Console.WriteLine();
-        Console.WriteLine("面板 · 端口顺延");
-        Check("17800 被占用时顺延到下一个空闲端口",
-            UiServer.ChoosePort(17800, 20, p => p >= 17803) == 17803);
-        Check("端口全被占用时明确失败（-1）",
-            UiServer.ChoosePort(17800, 20, _ => false) == -1);
-        Check("超出端口上限时停止顺延",
-            UiServer.ChoosePort(65534, 20, _ => false) == -1);
+        Console.WriteLine("面板 · 窗口尺寸");
+        Check("小于最小尺寸时抬到下限",
+            PanelLayout.ClampSize(200, 200, 1920, 1080) == (PanelLayout.MinWidth, PanelLayout.MinHeight),
+            $"{PanelLayout.MinWidth}×{PanelLayout.MinHeight}");
+        Check("超过屏幕可用区域时夹进屏幕",
+            PanelLayout.ClampSize(4000, 4000, 1600, 900) == (1600, 900));
+        Check("默认尺寸在常见屏幕上原样保留",
+            PanelLayout.ClampSize(PanelLayout.DefaultWidth, PanelLayout.DefaultHeight, 1920, 1080)
+                == (PanelLayout.DefaultWidth, PanelLayout.DefaultHeight));
 
         Console.WriteLine();
-        Console.WriteLine("预算公式前后端一致");
+        Console.WriteLine("面板 · 预算同源");
         Config bc = new Config();
         BudgetRequest req4k = new BudgetRequest { Width = 3840, Height = 2160, Depth = 16, Layers = 120, Fps = 25 };
         UiBudget ub = UiBudget.From(bc, 32, req4k);
@@ -199,18 +201,83 @@ public static class SelfTest
             Math.Abs(ub.CacheSeconds - expectSecs) < 0.01, $"{ub.CacheSeconds:F1} 秒");
 
         BudgetReport ev = Budget.Evaluate(bc, 32, req4k);
-        Check("下发给页面的初值与 memctl budget 同源",
+        Check("面板初值与 memctl budget 同源",
             Math.Abs(ub.FrameMB - ev.FrameMB) < 1e-9 && ub.MaxFrames == ev.MaxFrames && ub.Verdict == ev.Verdict,
             ev.Verdict + " / 并发 " + ev.MaxFrames);
 
-        using (System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(ub.ToJson()))
+        List<(string Label, string Value)> rows = ub.Rows();
+        Check("预算键值行齐全且数字对得上",
+            rows.Count == 6 &&
+            rows.Contains(("单帧体积", $"{ub.FrameMB:F1} MB")) &&
+            rows.Contains(("建议并发", $"{ub.MaxFrames} 路")) &&
+            rows.Contains(("评估", ev.Verdict)),
+            rows.Count + " 行");
+        Check("可缓存行同时给出帧数与秒数",
+            rows.Exists(r => r.Label == "可缓存" && r.Value.EndsWith(" 秒") && r.Value.Contains(" 帧 / ")),
+            rows.Find(r => r.Label == "可缓存").Value);
+
+        Check("4K 16bpc 120 层判为超预算，结论文案带降载动作",
+            ub.OverBudget && ub.Note.Contains("至少把并发压到"), ub.Note);
+
+        UiBudget light = UiBudget.From(bc, 32, new BudgetRequest { Width = 1920, Height = 1080, Depth = 8, Layers = 40 });
+        Check("小工程不超预算，结论改成每秒占用估算",
+            !light.OverBudget && light.Note.Contains("1 秒约需"), light.Note);
+
+        Check("提交内存只有到 90% 才算危险",
+            !new UiMem { CommitPct = 89.9 }.CommitHot && new UiMem { CommitPct = 90 }.CommitHot);
+
+        Console.WriteLine();
+        Console.WriteLine("面板 · 数据拼装");
+        GuardReport fakeGuard = new GuardReport { AeVersion = "26.0" };
+        fakeGuard.Items.Add(new GuardItem
         {
-            double payloadFrame = doc.RootElement.GetProperty("frameMB").GetDouble();
-            // 下发值保留三位小数，所以这里按 0.001 比，不是逐位相等
-            Check("下发的 JSON 可被解析且字段对得上",
-                Math.Abs(payloadFrame - ev.FrameMB) < 0.001 &&
-                doc.RootElement.GetProperty("verdict").GetString() == ev.Verdict);
-        }
+            Level = GuardLevel.Ok,
+            Title = "媒体缓存",
+            Actual = "12 GB / 340 个文件",
+            Advice = "总量正常。"
+        });
+        fakeGuard.Items.Add(new GuardItem
+        {
+            Level = GuardLevel.Fatal,
+            Title = "压缩磁盘缓存",
+            Actual = "已开启",
+            Advice = "关掉它",
+            FixId = "compress"
+        });
+
+        List<ActionRecord> fakeNotices = new List<ActionRecord>
+        {
+            new ActionRecord { Kind = ActionKind.Trim, Reason = "提交余量只剩 1.2 GB", Blocking = true }
+        };
+
+        Sample fakeSample = new Sample
+        {
+            System = Snapshot.Sample(),
+            Procs = new List<ProcEntry>(),
+            Ae = AeSignals.Absent
+        };
+
+        UiState ui = UiState.Build(new Config(), fakeSample, Phase.Idle, fakeGuard, fakeNotices, null);
+        Check("致命体检项置顶，可自动修复标记跟着 FixId 走",
+            ui.Guard.Items.Count == 2 &&
+            ui.Guard.Items[0].Level == GuardLevel.Fatal &&
+            ui.Guard.Items[0].CanFix &&
+            ui.Guard.Items[0].TitleText.EndsWith("（可自动修复）") &&
+            !ui.Guard.Items[1].CanFix,
+            ui.Guard.CountsText);
+        Check("没有建议的体检项不占建议行",
+            ui.Guard.Items[1].AdviceText == "建议 总量正常。" &&
+            new UiGuardItem { Advice = "" }.AdviceText == null);
+        Check("阻断项排在最前，其后才是预算动作",
+            ui.Advice.Count > 0 && ui.Advice[0].StartsWith("[阻断] ") &&
+            ui.Advice.Count > fakeNotices.Count,
+            ui.Advice.Count + " 条");
+        Check("偏好里读到版本时算\"已安装但没在跑\"，不编进程数",
+            ui.Ae.Found && ui.Ae.Procs == 0 && ui.Ae.WsMB == 0 && ui.Ae.Version == "26.0");
+
+        UiState noAe = UiState.Build(new Config(), fakeSample, Phase.Idle, new GuardReport(), null, null);
+        Check("完全没有 AE 痕迹时如实显示未检测到",
+            !noAe.Ae.Found && noAe.Phase.Key == "idle" && noAe.Phase.Intent == "流畅地剪");
 
         Console.WriteLine();
         Console.WriteLine("配置向后兼容 / 路径回退");
@@ -234,14 +301,7 @@ public static class SelfTest
                 StringComparison.OrdinalIgnoreCase), chosen.Source);
 
         Console.WriteLine();
-        Console.WriteLine("JSON 转义 / 诊断导出");
-        string raw = "a\"b\\c\n\t中文\u0001";
-        string escaped = JsonText.Escape(raw);
-        Check("JSON 转义可逆且不含裸换行",
-            System.Text.Json.JsonSerializer.Deserialize<string>(escaped) == raw && !escaped.Contains("\n"));
-        Check("控制字符被转成 \\u 形式",
-            escaped.Contains("\\u0001") && escaped.Contains("\\\\") && escaped.StartsWith("\""));
-
+        Console.WriteLine("诊断导出");
         DiagData fake = new DiagData
         {
             Os = "Windows 测试版",
