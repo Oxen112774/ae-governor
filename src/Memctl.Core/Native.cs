@@ -1,0 +1,276 @@
+using System.Runtime.InteropServices;
+
+namespace memctl;
+
+/// <summary>低层调用集合：内存状态、工作集回收、内存优先级、磁盘寻道属性。</summary>
+public static class Native
+{
+    public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+    public const uint PROCESS_SET_QUOTA = 0x0100;
+    public const uint PROCESS_SET_INFORMATION = 0x0200;
+
+    public const int ProcessMemoryPriority = 0;
+
+    public const uint MEMORY_PRIORITY_VERY_LOW = 1;
+    public const uint MEMORY_PRIORITY_LOW = 2;
+    public const uint MEMORY_PRIORITY_MEDIUM = 3;
+    public const uint MEMORY_PRIORITY_NORMAL = 5;
+
+    public const uint BELOW_NORMAL_PRIORITY_CLASS = 0x00004000;
+    public const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+    public const uint ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000;
+    public const uint HIGH_PRIORITY_CLASS = 0x00000080;
+
+    private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x2D1400;
+    private const uint StorageDeviceSeekPenaltyProperty = 7;
+    private const uint PropertyStandardQuery = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PERFORMANCE_INFORMATION
+    {
+        public uint cb;
+        public IntPtr CommitTotal;
+        public IntPtr CommitLimit;
+        public IntPtr CommitPeak;
+        public IntPtr PhysicalTotal;
+        public IntPtr PhysicalAvailable;
+        public IntPtr SystemCache;
+        public IntPtr KernelTotal;
+        public IntPtr KernelPaged;
+        public IntPtr KernelNonpaged;
+        public IntPtr PageSize;
+        public uint HandleCount;
+        public uint ProcessCount;
+        public uint ThreadCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORY_PRIORITY_INFO
+    {
+        public uint MemoryPriority;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STORAGE_PROPERTY_QUERY
+    {
+        public uint PropertyId;
+        public uint QueryType;
+        public byte AdditionalParameters;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DEVICE_SEEK_PENALTY_DESCRIPTOR
+    {
+        public uint Version;
+        public uint Size;
+        [MarshalAs(UnmanagedType.U1)] public bool IncursSeekPenalty;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    public static extern bool GetPerformanceInfo(ref PERFORMANCE_INFORMATION pPerformanceInformation, uint cb);
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref MEMORY_PRIORITY_INFO info, int cb);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint GetPriorityClass(IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr min, IntPtr max, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int pid);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa,
+        uint disp, uint flags, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(IntPtr hDevice, uint code,
+        ref STORAGE_PROPERTY_QUERY inBuf, uint inSize,
+        out DEVICE_SEEK_PENALTY_DESCRIPTOR outBuf, uint outSize, out uint returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool SetConsoleOutputCP(uint cp);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam,
+        string lParam, uint flags, uint timeout, out IntPtr result);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool LookupPrivilegeValueW(string host, string name, out long luid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll,
+        ref TOKEN_PRIVILEGES newState, uint len, IntPtr prev, IntPtr retLen);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TOKEN_PRIVILEGES
+    {
+        public uint PrivilegeCount;
+        public long Luid;
+        public uint Attributes;
+    }
+
+    /// <summary>取得前台窗口所属进程，用于"正在操作的程序不许动"的判断。</summary>
+    public static int ForegroundPid()
+    {
+        try
+        {
+            IntPtr h = GetForegroundWindow();
+            if (h == IntPtr.Zero) return 0;
+            GetWindowThreadProcessId(h, out int pid);
+            return pid;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>回收指定进程的工作集，把它的物理页交还给可用列表/待机列表。</summary>
+    public static bool TrimWorkingSet(int pid, out string error)
+    {
+        error = null;
+        IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid);
+        if (h == IntPtr.Zero)
+        {
+            error = "OpenProcess " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        try
+        {
+            if (EmptyWorkingSet(h)) return true;
+            error = "EmptyWorkingSet " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>设置进程内存优先级。这是内存管理器挑选淘汰页时的首要依据。</summary>
+    public static bool SetMemoryPriority(int pid, uint priority, out string error)
+    {
+        error = null;
+        IntPtr h = OpenProcess(PROCESS_SET_INFORMATION, false, pid);
+        if (h == IntPtr.Zero)
+        {
+            error = "OpenProcess " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        try
+        {
+            MEMORY_PRIORITY_INFO info = new MEMORY_PRIORITY_INFO { MemoryPriority = priority };
+            if (SetProcessInformation(h, ProcessMemoryPriority, ref info, Marshal.SizeOf<MEMORY_PRIORITY_INFO>()))
+                return true;
+            error = "SetProcessInformation " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    public static bool SetPriority(int pid, uint cls, out string error)
+    {
+        error = null;
+        IntPtr h = OpenProcess(PROCESS_SET_INFORMATION, false, pid);
+        if (h == IntPtr.Zero)
+        {
+            error = "OpenProcess " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        try
+        {
+            if (SetPriorityClass(h, cls)) return true;
+            error = "SetPriorityClass " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    public static uint GetPriority(int pid)
+    {
+        IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return 0;
+        try { return GetPriorityClass(h); }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>询问卷所在设备的寻道惩罚。返回 true 表示机械盘。</summary>
+    public static bool IsSeekPenaltyDevice(char driveLetter)
+    {
+        string path = @"\\.\" + char.ToUpperInvariant(driveLetter) + ":";
+        IntPtr h = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
+        try
+        {
+            STORAGE_PROPERTY_QUERY q = new STORAGE_PROPERTY_QUERY
+            {
+                PropertyId = StorageDeviceSeekPenaltyProperty,
+                QueryType = PropertyStandardQuery
+            };
+            DEVICE_SEEK_PENALTY_DESCRIPTOR d;
+            uint ret;
+            if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, ref q,
+                    (uint)Marshal.SizeOf<STORAGE_PROPERTY_QUERY>(), out d,
+                    (uint)Marshal.SizeOf<DEVICE_SEEK_PENALTY_DESCRIPTOR>(), out ret, IntPtr.Zero))
+                return d.IncursSeekPenalty;
+            return false;
+        }
+        catch { return false; }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>尝试拿到监视器句柄权限（SeDebug / SeIncreaseQuota），拿不到也不致命。</summary>
+    public static void EnablePrivileges()
+    {
+        IntPtr token;
+        if (!OpenProcessToken(new IntPtr(-1), 0x0020 | 0x0008, out token)) return;
+        try
+        {
+            foreach (string name in new[] { "SeDebugPrivilege", "SeIncreaseQuotaPrivilege" })
+            {
+                long luid;
+                if (!LookupPrivilegeValueW(null, name, out luid)) continue;
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES
+                {
+                    PrivilegeCount = 1,
+                    Luid = luid,
+                    Attributes = 0x00000002
+                };
+                AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+        finally { CloseHandle(token); }
+    }
+}

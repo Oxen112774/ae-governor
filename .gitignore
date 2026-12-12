@@ -1,0 +1,27 @@
+# 构建产物
+bin/
+obj/
+dist/
+dist-*/
+*.user
+
+# 只发布源码，可执行文件不进仓库
+*.exe
+*.dll
+*.pdb
+*.runtimeconfig.json
+*.deps.json
+
+# 运行时生成（含本机路径，不能入库）
+memctl.json
+memctl.log
+plan.json
+memctl-report.jsx
+*.bak
+*.memctl.bak
+
+# 编辑器与系统
+.vs/
+.idea/
+Thumbs.db
+.DS_Store

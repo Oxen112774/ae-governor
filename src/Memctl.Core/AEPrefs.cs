@@ -1,0 +1,256 @@
+using System.Text;
+
+namespace memctl;
+
+/// <summary>
+/// After Effects 偏好设置读写。AE 的偏好文件是「节 + 键 = 值」的纯文本，
+/// 文件名随语言变化（中文版是「设置.txt」），内容里的非 ASCII 用转义表示，
+/// 所以只需逐行定位即可安全修改，改前一律留备份。
+/// </summary>
+public sealed class AEPrefs
+{
+    public string FilePath;
+    public string AeVersion;
+    public Encoding Enc = new UTF8Encoding(false);
+    public bool HasBom;
+
+    private string[] _lines;
+    private string _newline = "\r\n";
+
+    public static AEPrefs Find(Config cfg)
+    {
+        string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Adobe", "After Effects");
+        if (!Directory.Exists(root)) return null;
+
+        // 取版本号最大的子目录
+        string best = null;
+        System.Version vBest = new System.Version(0, 0);
+        foreach (string d in Directory.GetDirectories(root))
+        {
+            string name = Path.GetFileName(d);
+            if (!System.Version.TryParse(name, out System.Version v)) continue;
+            if (v > vBest) { vBest = v; best = d; }
+        }
+        if (best == null) return null;
+
+        // 主偏好文件形如「... 26.0 设置.txt」或「... 26.0 Prefs.txt」，
+        // 同目录下还有 -effects / -paint / -indep-* 等分项文件，必须只认主文件。
+        string[] txts = Directory.GetFiles(best, "*.txt");
+        string main = null;
+        foreach (string f in txts)
+        {
+            string n = Path.GetFileNameWithoutExtension(f);
+            if (n.EndsWith(" 设置", StringComparison.OrdinalIgnoreCase) ||
+                n.EndsWith(" Prefs", StringComparison.OrdinalIgnoreCase) ||
+                n.Equals("Prefs", StringComparison.OrdinalIgnoreCase))
+            {
+                main = f;
+                break;
+            }
+        }
+        if (main == null)
+        {
+            foreach (string f in txts)
+            {
+                string n = Path.GetFileName(f);
+                if (n.Contains("Prefs", StringComparison.OrdinalIgnoreCase) ||
+                    n.Contains("设置", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (n.Contains("indep", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (n.Contains("MC Prefs", StringComparison.OrdinalIgnoreCase)) continue;
+                    main = f;
+                    break;
+                }
+            }
+        }
+        if (main == null) return null;
+
+        AEPrefs p = new AEPrefs { FilePath = main, AeVersion = Path.GetFileName(best) };
+        p.Load();
+        return p;
+    }
+
+    public void Load()
+    {
+        byte[] bytes = File.ReadAllBytes(FilePath);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        {
+            Enc = new UTF8Encoding(true);
+            HasBom = true;
+        }
+        else if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            Enc = Encoding.Unicode;
+        }
+        else
+        {
+            Enc = new UTF8Encoding(false);
+        }
+
+        string text = Enc.GetString(bytes);
+        if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
+        _newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        _lines = text.Split('\n');
+        for (int i = 0; i < _lines.Length; i++)
+            _lines[i] = _lines[i].TrimEnd('\r');
+    }
+
+    /// <summary>读取某节下的键值，找不到返回 null。</summary>
+    public string Get(string section, string key)
+    {
+        int start = FindSection(section);
+        if (start < 0) return null;
+        for (int i = start + 1; i < _lines.Length; i++)
+        {
+            string t = _lines[i].Trim();
+            if (t.StartsWith("[")) break;
+            if (t.StartsWith("\"" + key + "\"", StringComparison.OrdinalIgnoreCase))
+            {
+                int eq = t.IndexOf('=');
+                if (eq < 0) return null;
+                return Unquote(t[(eq + 1)..].Trim());
+            }
+        }
+        return null;
+    }
+
+    /// <summary>写入某节下的键值，节或键不存在时补一行。返回是否真的改动。</summary>
+    public bool Set(string section, string key, string value)
+    {
+        bool unchanged;
+        string existing = Get(section, key);
+        if (existing != null)
+        {
+            if (existing == value) return false;
+            unchanged = false;
+        }
+        else
+        {
+            unchanged = true;
+        }
+
+        int start = FindSection(section);
+        if (start < 0)
+        {
+            Array.Resize(ref _lines, _lines.Length + 3);
+            _lines[^3] = "";
+            _lines[^2] = "[\"" + section + "\"]";
+            _lines[^1] = "\t\"" + key + "\" = " + value;
+            return true;
+        }
+
+        if (!unchanged)
+        {
+            for (int i = start + 1; i < _lines.Length; i++)
+            {
+                string t = _lines[i].Trim();
+                if (t.StartsWith("[")) break;
+                if (t.StartsWith("\"" + key + "\"", StringComparison.OrdinalIgnoreCase))
+                {
+                    int eq = _lines[i].IndexOf('=');
+                    _lines[i] = _lines[i][..(eq + 1)] + " " + value;
+                    return true;
+                }
+            }
+        }
+
+        // 键不存在：插到本节末尾
+        int insertAt = start + 1;
+        for (int i = start + 1; i < _lines.Length; i++)
+        {
+            string t = _lines[i].Trim();
+            if (t.StartsWith("[")) break;
+            insertAt = i + 1;
+        }
+        List<string> list = _lines.ToList();
+        list.Insert(insertAt, "\t\"" + key + "\" = " + value);
+        _lines = list.ToArray();
+        return true;
+    }
+
+    /// <summary>写回磁盘，先备份。</summary>
+    public string Commit()
+    {
+        string bak = FilePath + ".memctl.bak";
+        if (!File.Exists(bak)) File.Copy(FilePath, bak, false);
+        string nl = _newline;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < _lines.Length; i++)
+        {
+            sb.Append(_lines[i]);
+            if (i < _lines.Length - 1) sb.Append(nl);
+        }
+        File.WriteAllBytes(FilePath, Enc.GetBytes(sb.ToString()));
+        return bak;
+    }
+
+    private int FindSection(string section)
+    {
+        string want = "[\"" + section + "\"]";
+        for (int i = 0; i < _lines.Length; i++)
+        {
+            if (string.Equals(_lines[i].Trim(), want, StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return -1;
+    }
+
+    private static string Unquote(string s)
+    {
+        if (s.Length >= 2 && s[0] == '"' && s[^1] == '"') return s[1..^1];
+        return s;
+    }
+
+    /// <summary>探测各卷根目录下是否存在 pagefile.sys。比读注册表或 WMI 更省事。</summary>
+    public static string[] FindPagefiles()
+    {
+        List<string> found = new List<string>();
+        foreach (DriveInfo d in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
+                string p = Path.Combine(d.RootDirectory.FullName, "pagefile.sys");
+                if (File.Exists(p)) found.Add(p);
+            }
+            catch { }
+        }
+        return found.ToArray();
+    }
+
+    /// <summary>找到 AE 安装目录下的 Support Files。</summary>
+    public static string FindSupportFiles(Config cfg)
+    {
+        foreach (string root in cfg.AeRoots)
+        {
+            if (!Directory.Exists(root)) continue;
+            foreach (string d in Directory.GetDirectories(root))
+            {
+                string n = Path.GetFileName(d);
+                if (!n.Contains("After Effects")) continue;
+                string sf = Path.Combine(d, "Support Files");
+                if (Directory.Exists(sf)) return sf;
+            }
+        }
+        return null;
+    }
+
+    public static int CountPlugins(string supportFiles)
+    {
+        if (supportFiles == null) return -1;
+        string dir = Path.Combine(supportFiles, "Plug-ins");
+        if (!Directory.Exists(dir)) return -1;
+        int n = 0;
+        try
+        {
+            foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                string e = Path.GetExtension(f).ToLowerInvariant();
+                if (e == ".aex" || e == ".plugin") n++;
+            }
+        }
+        catch { }
+        return n;
+    }
+}

@@ -1,0 +1,273 @@
+# memctl
+
+给 After Effects 用的全过程内存调度器 + 内存预算评估。Windows 平台，不注入 AE、不杀进程、不改系统缓存。
+
+它回答两个问题：
+
+1. **现在是什么阶段，该怎么调？**——AE 在启动、编辑、预览、渲染时的内存行为差一个数量级，一套阈值走不到底。
+2. **这台机器的内存，能撑住什么规格的工程？**——先把边界算清楚，再谈效果。
+
+---
+
+## 为什么不能只做"一键释放内存"
+
+`EmptyWorkingSet` 只是把页从物理内存挪到待机列表，**提交内存（commit）一个字节都不会减少**。任何宣称"一键释放 5GB"的工具，本质是让下一次读盘变慢。
+
+所以 memctl 把两个指标严格分开：
+
+| 指标 | 能不能靠工具改善 | 手段 |
+|---|---|---|
+| 物理可用内存 | 能 | 回收闲置进程工作集 |
+| 提交内存上限 | **不能** | 只能靠页文件余量和关程序 |
+
+---
+
+## 快速开始
+
+```bat
+memctl status                     :: 现状 + 所处阶段 + 判定
+memctl-tray                       :: 托盘常驻，自动接管
+memctl budget                     :: 当前内存能撑住多大工程
+memctl preflight                  :: 开渲之前跑一次，有阻断项返回非零
+```
+
+托盘（`memctl-tray.exe` 或 `tray.cmd`）会常驻通知区，图标颜色随阶段变化：
+灰=空闲、橙=启动、绿=编辑、青=预览、红=渲染。
+右键可以切换意图、立即回收、跑预检、开关自启、打开日志。
+
+管理员权限能多做两件事：调整其它账户进程的优先级、写系统级设置。没提权也能跑，只是动作范围变小。
+
+---
+
+## 五个阶段
+
+| 阶段 | 判据 | 调控目标 |
+|---|---|---|
+| `Idle` | AE 未运行 | 低频整理 |
+| `Launching` | 进程启动 20 秒内 | 给插件加载让出连续物理页 |
+| `Steady` | CPU 低、提交缓慢爬升 | 小步回收，压住提交 |
+| `Caching` | 前台且 CPU 中等 | **绝不回收 AE**，它吃进去的是你要的 |
+| `Rendering` | 多进程 / CPU 高 / 提交斜率大 | 提前限流，事后无用 |
+
+不加 `导入` / `编辑` / `导出` 三个独立状态，是因为从进程外部拿不到能稳定区分它们的证据。
+一个经常误判的六段状态机，不如一个判得准的五段。这条取舍是有意的。
+
+判据是纯函数（`Phase.Classify`），可以直接单测，不依赖真机。
+
+---
+
+## 内存预算：规定内怎么出好效果
+
+低配机器上做燃剪或 3D 合成，问题通常不是"AE 太吃内存"，而是**规格和内存没对上**。
+
+```bat
+memctl budget                                  :: 1080p / 8bpc / 40 层
+memctl budget --w=3840 --h=2160 --depth=32 --layers=80
+```
+
+输出示例（16GB 机器）：
+
+```
+工程规格   3840×2160 @ 32bpc  30 fps  80 层
+系统内存   15.9 GB   留给系统 4.0 GB   能给 AE 11.1 GB
+单帧体积   126.6 MB   可缓存约 41 帧 / 1 秒预览
+评估结果   严重超预算   建议预览 1/4 分辨率，并发 2 路
+```
+
+只有一项是精确计算：**单帧体积 = 宽 × 高 × 每像素字节数**。
+可缓存秒数是量级估算，系数写在 `Budget.cs` 注释里，不要当精确值用。
+
+按收益排序的结构性手段（工具只负责告诉你，改工程还是得你在 AE 里改）：
+
+1. **预渲染重图层**——粒子、3D、模糊、发光先渲成中间素材再回贴。低内存机器上最有效。
+2. **降位深**——32bpc 每像素是 8bpc 的 4 倍。燃剪绝大多数镜头 8bpc 就够。
+3. **预览降分辨率**——Half / Quarter，只有最终输出才用 Full。
+4. **素材转中间格式**——ProRes / DNxHR 比 H.264 更省解码开销。
+5. **锁死并发路数**——`memctl ae --mfr=N`，别用自动。
+
+---
+
+## 预渲染清单：具体该先渲哪几个
+
+预算告诉你"撑不住"，`plan` 告诉你"砍哪里"。
+
+```bat
+memctl plan --emit                 :: 生成 AE 脚本
+:: 在 AE 里：文件 → 脚本 → 运行脚本文件 → memctl-report.jsx
+memctl plan                        :: 输出按收益排序的清单
+memctl plan --scan=工程.aep        :: 不打开 AE 的粗略体检
+```
+
+输出示例：
+
+```
+粒子BG_comp    权重 186.4  |  18 层 / 22 效果 / 重 9 / 引用 2
+3D标志_comp    权重 141.2  |  12 层 / 9 效果 / 重 7 / 引用 1
+光效叠加        权重  96.8  |   8 层 / 14 效果 / 重 6 / 引用 3
+```
+
+两条路精度不同，这点必须分清：
+
+| 方式 | 精度 | 代价 |
+|---|---|---|
+| `--emit` + AE 脚本 | 逐合成的准确结构（AE 自己的对象模型读出来的） | 要打开 AE 跑一次 |
+| `--scan=` | 只有特征命中次数，定位不到具体合成 | 秒出，不用开 AE |
+
+`.aep` 是 gzip 压缩的 RIFX 二进制，不解析块结构就无法把效果归属到合成。所以 `--scan` 只报"检出多少处"，**不会假装能给出逐合成清单**。
+
+排序规则：**只有被其它合成引用的（`used >= 1`）才值得整体预渲染**——根合成预渲染等于把成片再压一遍。
+权重 = 重效果权重之和 + 效果数 × 0.6 + 图层数 × 0.4，是相对排序值，不是内存预测。
+
+### 特征串必须用 matchName
+
+早期版本用 `glow`、`element`、`blur` 这类短词做二进制匹配，在真实工程上误报严重：
+
+| 工程 | 短词匹配 | 改用 matchName 后 |
+|---|---|---|
+| `MIR_presets_CS4.aep` | Glow **126** 处、Element 3D 1 处 | Glow **29** 处、Element 3D **0** 处 |
+| `Motion Mosh - Sample Project.aep` | Glow **76** 处、Element 3D 1 处 | 两项均 **0** 处 |
+
+`element` 实际匹配到的是 `elements` 这类单词片段，`glow` 则把参数名和注释文本一起算进去了。
+修正方式是改用 AE 内部存储的 matchName（`adbe glo2`、`adbe fractal noise`、`adbe gaussian blur 2`），
+因为 AE 是把效果按 matchName 写进 RIFX 块的。**后续新增识别项时请沿用这条规则，不要再加短词。**
+
+另外实测确认：`.aep` 并不总是 gzip 压缩（CS4 时代的工程就不是），所以扫描器两条路都要留着。
+
+---
+
+## 干预手段只有三类
+
+1. **内存优先级**（`SetProcessInformation`）——告诉内存管理器"内存紧张时先淘汰它"。最持久的一层。
+2. **工作集回收**（`EmptyWorkingSet`）——只回收 CPU 静止够久、且占用够大的进程。
+3. **偏好设置限流**（改写 AE 的 prefs）——改前自动备份为 `.memctl.bak`，AE 运行中拒绝写入。
+
+不做：杀进程、挂起进程、清空文件缓存、注入 AE、改注册表缓存开关。
+
+---
+
+## 命令
+
+```
+memctl status                    现状 + 阶段 + 判定 + 建议
+memctl watch [--verbose]         常驻盯守（有界面）
+memctl daemon                    常驻盯守（无界面，供自启）
+memctl trim [--with-editor]      立刻回收一轮
+memctl preflight                 渲染前预检，阻断时退出码 1
+memctl budget [--w= --h= --depth= --fps= --layers=]
+memctl plan [--emit | --scan=工程.aep]  预渲染清单
+memctl ae [--mfr=N] [--reserve=N]  AE 体检与限流
+memctl intent smooth|render      切换意图
+memctl cache [--clean --yes]     查看 / 清理缓存
+memctl apply --temp|--pagefile|--priority|--autostart|--all
+memctl undo  --temp|--pagefile|--priority|--autostart|--all
+memctl selftest                  内置自检（34 项）
+```
+
+`apply` 与 `undo` 一一对应，所有系统级改动都可回退。
+
+---
+
+## 两个意图，没有一堆开关
+
+```bat
+memctl intent smooth    :: 我要流畅地剪（默认）
+memctl intent render    :: 我要尽快渲完
+```
+
+意图只影响两件事：渲染阶段给 AE 的 CPU 优先级档位、后台回收的激进程度。
+其余阈值在 `memctl.json` 里。
+
+---
+
+## 目录结构
+
+```
+src/
+  Memctl.Core/                库：无控制台依赖，可被 CLI / 托盘 / 未来的 GUI 复用
+    Config.cs                 配置模型（对外只暴露意图）
+    Native.cs                 Win32 调用
+    AEPrefs.cs                AE 偏好读写（多语言文件名 + 备份 + 编码保持）
+    Probes.cs                 采样：内存、进程、AE 信号（含主编辑器识别）
+    Phase.cs                  阶段状态机（纯函数）
+    Policy.cs                 阶段 × 意图 策略表
+    Action.cs                 执行器与动作记录
+    Preflight.cs              渲染前预检
+    Budget.cs                 内存预算评估
+    Governor.cs               调度主循环
+    Log.cs                    日志
+
+  Memctl.Cli/                 memctl.exe
+    Program.cs                CLI 与系统级操作
+    Report.cs                 终端界面
+    SelfTest.cs               内置自检
+
+  Memctl.Tray/                memctl-tray.exe
+    TrayProgram.cs            通知区常驻，后台线程调度 + UI 线程刷新
+```
+
+设计约束（改代码时请守住）：
+
+- **采集与执行分离**：策略层不直接碰 `Process`，方便测试。
+- **动作幂等 + 可撤销**：重复下发不等于重复伤害。
+- **无理由不执行**：每个 `ActionRecord` 必须带 `Reason` 并写入日志。
+- **权限最小化**：没提权就降级，不把异常抛给用户。
+- **托盘不阻塞**：采样与决策永远不在 UI 线程。
+
+### 构建
+
+```bat
+dotnet build src\Memctl.Core\Memctl.Core.csproj -c Release
+dotnet publish src\Memctl.Cli\Memctl.Cli.csproj -c Release -o dist
+dotnet publish src\Memctl.Tray\Memctl.Tray.csproj -c Release -o dist
+```
+
+需要 .NET 10 SDK。目标机器需要 .NET 10 运行时；想免运行时就把发布加上 `-r win-x64 --self-contained true`。
+
+---
+
+## 配置
+
+首次运行在工具目录生成 `memctl.json`。常用项：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `Intent` | `Smooth` | 意图 |
+| `MinTrimMB` | `180` | 小于该值的进程不收 |
+| `IdleSeconds` | `20` | CPU 静止多久算空闲 |
+| `CooldownSeconds` | `25` | 两次回收的间隔，防抖动 |
+| `Phase.LaunchWindowSeconds` | `20` | 启动窗口 |
+| `Phase.RenderCpuPercent` | `55` | 判为渲染的 CPU 占比 |
+| `MinCommitHeadroomGB` | `2.0` | 预检的提交余量警戒线 |
+| `MinDiskFreeGB` | `5.0` | 预检的磁盘警戒线 |
+| `MaxConcurrentFrames` | `6` | 限流目标路数 |
+| `ReserveFloorGB` | `4.0` | 预算评估给系统留的地板 |
+
+---
+
+## 已知边界
+
+- 只支持 Windows。核心机制依赖 `SetProcessInformation(ProcessMemoryPriority)`，没有跨平台等价物。
+- AE 运行中会整份回写偏好文件，`ae --mfr` 必须 AE 退出后执行。
+- 渲染**开始之后**内存爆掉，本工具救不回来，只能在开始前拦。
+- 阶段判定依赖 CPU 与提交斜率，几秒级别的短任务可能来不及收敛，会停在上一阶段。
+- 插件内部缓冲、AE 的 RAM cache 上限都不可从外部观测，因此不做任何"预测具体数字"的承诺。
+- 同一台机器同时开 AE 和剪映时，按私有提交最大的一组认定主编辑器；两者都很大时判据仍可能混淆。
+- 二进制扫描只认已知的 matchName。冷门插件（或尚未收录的新版本）不会出现在结果里，宁可漏报也不放大误报。
+- 托盘程序的界面刷新是 1 秒一次；采样在后台线程，界面卡顿不会影响决策。
+
+---
+
+## 自检
+
+```bat
+memctl selftest
+```
+
+不依赖 xunit / NUnit，clone 下来直接能验证阶段判定与策略表不变量。
+
+---
+
+## 许可证
+
+MIT。可商用、可修改、可闭源再发布，保留版权声明即可。
+

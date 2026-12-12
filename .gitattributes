@@ -1,0 +1,12 @@
+# 统一换行，避免 Windows / Linux 贡献者互相改动整份文件
+* text=auto eol=lf
+
+# Windows 批处理必须是 CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制
+*.exe binary
+*.dll binary
+*.png binary
+*.ico binary

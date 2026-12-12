@@ -1,0 +1,819 @@
+using System.Diagnostics;
+using System.Text;
+using memctl.Core;
+using memctl.Probe;
+using memctl.Report;
+
+namespace memctl;
+
+internal static class Program
+{
+    private static Config _cfg;
+    private static volatile bool _stop;
+
+    private static int Main(string[] rawArgs)
+    {
+        try
+        {
+            Native.SetConsoleOutputCP(65001);
+            Console.OutputEncoding = new UTF8Encoding(false);
+        }
+        catch { }
+
+        _cfg = Config.Load();
+        Native.EnablePrivileges();
+
+        string cmd = rawArgs.Length > 0 ? rawArgs[0].ToLowerInvariant() : "status";
+        HashSet<string> flags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string a in rawArgs.Skip(1))
+            if (a.StartsWith("-")) flags.Add(a.TrimStart('-').ToLowerInvariant());
+
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            _stop = true;
+        };
+
+        try
+        {
+            switch (cmd)
+            {
+                case "status":
+                case "st":
+                    return CmdStatus();
+                case "watch":
+                    return CmdWatch(flags.Contains("verbose"));
+                case "daemon":
+                    return CmdDaemon();
+                case "trim":
+                    return CmdTrim(flags.Contains("with-editor"));
+                case "ae":
+                    return CmdAe(flags);
+                case "preflight":
+                    return CmdPreflight();
+                case "budget":
+                    return CmdBudget(flags);
+                case "plan":
+                    return CmdPlan(flags);
+                case "intent":
+                    return CmdIntent(rawArgs.Length > 1 ? rawArgs[1] : null);
+                case "cache":
+                    return CmdCache(flags.Contains("clean"), flags.Contains("yes"));
+                case "apply":
+                    return CmdApply(flags);
+                case "undo":
+                    return CmdUndo(flags);
+                case "selftest":
+                    return SelfTest.Run();
+                case "help":
+                case "-h":
+                case "--help":
+                    return CmdHelp();
+                default:
+                    Console.WriteLine("未知命令：" + cmd);
+                    return CmdHelp();
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine("执行失败：" + ex.Message);
+            Console.ResetColor();
+            return 1;
+        }
+    }
+
+    private static int CmdHelp()
+    {
+        Console.WriteLine();
+        Console.WriteLine("memctl · AE 全过程内存调度器");
+        Console.WriteLine();
+        Console.WriteLine("  memctl status                 看一次当前状态、所处阶段和判定");
+        Console.WriteLine("  memctl watch [--verbose]      常驻盯守：自动判阶段、自动介入");
+        Console.WriteLine("  memctl daemon                 无界面常驻（供开机自启调用）");
+        Console.WriteLine("  memctl trim [--with-editor]   立刻回收一轮");
+        Console.WriteLine("  memctl preflight              渲染前预检，有阻断项返回非零");
+        Console.WriteLine("  memctl budget [--w= --h= --depth= --fps= --layers=]");
+        Console.WriteLine("                                按当前内存评估这套工程规格能不能跑");
+        Console.WriteLine("  memctl plan                   预渲染清单（需先 --emit 并在 AE 里跑过）");
+        Console.WriteLine("    --emit                      生成 AE 脚本，跑完得到逐合成权重");
+        Console.WriteLine("    --scan=工程.aep             不打开 AE 的粗略体检");
+        Console.WriteLine("  memctl ae [--mfr=N] [--reserve=N]   AE 配置体检与限流");
+        Console.WriteLine("  memctl intent smooth|render   切换意图（默认 smooth）");
+        Console.WriteLine("  memctl cache [--clean --yes]  查看/清理缓存");
+        Console.WriteLine("  memctl apply [选项]           写入系统级调整");
+        Console.WriteLine("     --temp / --pagefile / --priority / --autostart / --all");
+        Console.WriteLine("  memctl undo  [选项]           撤销上面的调整");
+        Console.WriteLine("  memctl selftest               跑内置自检");
+        Console.WriteLine();
+        Console.WriteLine("  配置  " + _cfg.ConfigPath);
+        Console.WriteLine("  日志  " + _cfg.LogPath);
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdStatus()
+    {
+        Governor gov = new Governor(_cfg);
+        Outcome o = gov.Peek();
+        Report.Report.Status(_cfg, o);
+        return 0;
+    }
+
+    private static int CmdTrim(bool withEditor)
+    {
+        Sampler sampler = new Sampler();
+        Sample s = sampler.Collect(_cfg);
+
+        Console.WriteLine();
+        Console.WriteLine($"回收前：可用 {s.System.AvailGB:F2} GB / 提交 {s.System.CommitPct:F1}%");
+        ActionResult r = new Executor().TrimAll(s, _cfg, withEditor);
+        foreach (var g in r.Actions
+                             .GroupBy(a => a.Target)
+                             .Select(g => (name: g.Key, mb: g.Sum(x => x.MB), n: g.Count()))
+                             .OrderByDescending(x => x.mb))
+        {
+            Console.WriteLine($"  {g.name,-24} {g.mb,7:F0} MB" + (g.n > 1 ? $"   ({g.n} 个进程)" : ""));
+        }
+        Sample after = sampler.Collect(_cfg);
+        Console.WriteLine($"回收后：可用 {s.System.AvailGB:F2} → {after.System.AvailGB:F2} GB   （回收 {r.TrimmedCount} 个进程）");
+        Console.WriteLine("提示：回收只是把闲置进程的物理页让出来，提交内存本身不会因此下降。");
+        Log.Write(_cfg.LogPath, $"trim {r.TrimmedCount} procs {r.TrimmedMB:F0}MB");
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdWatch(bool verbose)
+    {
+        bool plain = Console.IsOutputRedirected;
+        if (!plain)
+        {
+            try { Console.Clear(); } catch { }
+            try { Console.CursorVisible = false; } catch { }
+        }
+
+        Governor gov = new Governor(_cfg);
+        Stopwatch sw = Stopwatch.StartNew();
+        long ticks = 0;
+        Outcome last = null;
+
+        while (!_stop)
+        {
+            long begin = sw.ElapsedMilliseconds;
+            Outcome o = gov.Tick();
+            last = o;
+            Explain(o);
+            Report.Report.Watch(_cfg, o, ++ticks, sw.Elapsed, verbose, plain);
+
+            int wait = _cfg.IntervalMs - (int)(sw.ElapsedMilliseconds - begin);
+            for (int k = 0; k < Math.Max(0, wait) / 50; k++)
+            {
+                if (_stop) break;
+                Thread.Sleep(50);
+            }
+        }
+
+        if (!plain)
+        {
+            try { Console.CursorVisible = true; } catch { }
+        }
+        Console.WriteLine();
+        Console.WriteLine("已退出盯守。");
+        return 0;
+    }
+
+    private static int CmdDaemon()
+    {
+        Governor gov = new Governor(_cfg);
+        Log.Write(_cfg.LogPath, "daemon 启动");
+        while (true)
+        {
+            Outcome o = gov.Tick();
+            Explain(o);
+            Thread.Sleep(Math.Max(500, _cfg.IntervalMs));
+        }
+    }
+
+    /// <summary>把所有干预写成"为什么"，这是可解释性的唯一落地点。</summary>
+    private static void Explain(Outcome o)
+    {
+        if (o.PhaseChanged) Log.Write(_cfg.LogPath, $"phase -> {o.Phase}");
+        foreach (ActionRecord a in o.Result.Actions)
+        {
+            if (a.Kind == ActionKind.MemoryPriority) continue;
+            Log.Write(_cfg.LogPath, $"[{o.Phase}] {a.Tag} {a.Target}#{a.Pid} {a.MB:F0}MB — {a.Reason}");
+        }
+        foreach (ActionRecord n in o.Notices)
+            Log.Write(_cfg.LogPath, $"[{o.Phase}] 预检 {n.Reason}");
+    }
+
+    private static string FlagValue(HashSet<string> flags, string name)
+    {
+        foreach (string f in flags)
+            if (f.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                return f[(name.Length + 1)..];
+        return null;
+    }
+
+    private static int CmdPreflight()
+    {
+        Sampler sampler = new Sampler();
+        Sample s = sampler.Collect(_cfg);
+        AEPrefs prefs = AEPrefs.Find(_cfg);
+
+        Console.WriteLine();
+        Report.Report.Head("渲染前预检");
+        Report.Report.Rule();
+        List<ActionRecord> list = Preflight.Check(_cfg, s.System, s.Ae, prefs);
+
+        bool blocking = false;
+        foreach (ActionRecord a in list)
+        {
+            if (a.Blocking)
+            {
+                blocking = true;
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.Write("  [阻断] ");
+            }
+            else
+            {
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.Write("  [提示] ");
+            }
+            Console.ResetColor();
+            Console.WriteLine(Wrap(a.Reason, 66, "         "));
+        }
+        Report.Report.Rule();
+        Console.WriteLine(blocking
+            ? "  结论：有阻断项，现在开渲有较大概率失败。"
+            : "  结论：可以开渲。");
+        Console.WriteLine();
+        Log.Write(_cfg.LogPath, $"preflight blocking={blocking} items={list.Count}");
+        return blocking ? 1 : 0;
+    }
+
+    private static int CmdBudget(HashSet<string> flags)
+    {
+        BudgetRequest req = new BudgetRequest();
+
+        int IV(string key, int fallback)
+        {
+            string v = FlagValue(flags, key);
+            return v != null && int.TryParse(v, out int n) ? n : fallback;
+        }
+        double DV(string key, double fallback)
+        {
+            string v = FlagValue(flags, key);
+            return v != null && double.TryParse(v, out double n) ? n : fallback;
+        }
+
+        req.Width = Math.Max(64, IV("w", req.Width));
+        req.Height = Math.Max(64, IV("h", req.Height));
+        req.Depth = IV("depth", req.Depth) switch { 16 => 16, 32 => 32, _ => 8 };
+        req.Layers = Math.Max(1, IV("layers", req.Layers));
+        req.Fps = Math.Max(1, DV("fps", req.Fps));
+
+        BudgetReport r = Budget.Evaluate(_cfg, Snapshot.Sample(), req);
+        Report.Report.Budget(_cfg, r, req);
+        Log.Write(_cfg.LogPath,
+            $"budget {req.Width}x{req.Height}@{req.Depth}bpc layers={req.Layers} verdict={r.Verdict}");
+        return 0;
+    }
+
+    private static int CmdPlan(HashSet<string> flags)
+    {
+        string scanTarget = FlagValue(flags, "scan");
+
+        if (scanTarget != null)
+        {
+            if (!File.Exists(scanTarget))
+            {
+                Console.WriteLine("找不到文件：" + scanTarget);
+                return 1;
+            }
+            var (hits, compressed, bytes) = Plan.Scan(scanTarget);
+            Report.Report.PlanScan(scanTarget, compressed, bytes, hits);
+            return 0;
+        }
+
+        if (flags.Contains("emit"))
+        {
+            Directory.CreateDirectory(_cfg.ToolDir);
+            string script = Plan.BuildScript(_cfg);
+            string path = Plan.ScriptPath(_cfg);
+            File.WriteAllText(path, script, new UTF8Encoding(true));
+            Console.WriteLine();
+            Console.WriteLine("  已生成 " + path);
+            Console.WriteLine();
+            Console.WriteLine("  在 AE 里：文件 → 脚本 → 运行脚本文件，选中它。");
+            Console.WriteLine("  跑完再执行 memctl plan，就会输出预渲染清单。");
+            Console.WriteLine();
+            Log.Write(_cfg.LogPath, "plan emit " + path);
+            return 0;
+        }
+
+        PlanReport r = Plan.Read(_cfg);
+        if (r == null)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  还没有分析结果（" + Plan.ReportPath(_cfg) + "）。");
+            Console.WriteLine();
+            Console.WriteLine("  两种做法：");
+            Console.WriteLine("    memctl plan --emit           在 AE 里跑一次脚本，得到逐合成清单（准确）");
+            Console.WriteLine("    memctl plan --scan=工程.aep  不打开 AE 的粗略体检（只有特征命中次数）");
+            Console.WriteLine();
+            return 0;
+        }
+
+        Report.Report.Plan(_cfg, r);
+        return 0;
+    }
+
+    private static int CmdIntent(string value)
+    {
+        Console.WriteLine();
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            Console.WriteLine("  当前意图：" + (_cfg.Intent == Intent.Render ? "render（尽快渲完）" : "smooth（流畅地剪）"));
+            Console.WriteLine("  切换：memctl intent smooth | render");
+            Console.WriteLine();
+            return 0;
+        }
+
+        Intent next = value.ToLowerInvariant() switch
+        {
+            "render" or "fast" or "渲染" => Intent.Render,
+            "smooth" or "流畅" => Intent.Smooth,
+            _ => (Intent)(-1)
+        };
+        if ((int)next < 0)
+        {
+            Console.WriteLine("  只接受 smooth 或 render。");
+            return 1;
+        }
+
+        _cfg.Intent = next;
+        _cfg.Save();
+        Console.WriteLine("  已切换意图：" + (next == Intent.Render ? "render" : "smooth"));
+        Console.WriteLine("  影响：渲染阶段给 AE 多一档 CPU 优先级，后台回收更激进。");
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdAe(HashSet<string> flags)
+    {
+        AEPrefs prefs = AEPrefs.Find(_cfg);
+        if (prefs == null)
+        {
+            Console.WriteLine("没有找到 AE 偏好设置目录。");
+            return 1;
+        }
+
+        bool running = Process.GetProcessesByName("AfterFX").Length > 0;
+
+        Console.WriteLine();
+        Report.Report.Head("After Effects");
+        Report.Report.Rule();
+        Report.Report.AePanel(_cfg, new Sampler().Collect(_cfg).Procs, true);
+        Report.Report.Rule();
+
+        string mfr = FlagValue(flags, "mfr");
+        string reserve = FlagValue(flags, "reserve");
+        if (mfr == null && reserve == null)
+        {
+            Console.WriteLine("  可调项");
+            Console.WriteLine("    --mfr=N       并发帧渲染路数上限（默认建议 " + Preflight.RecommendFrames(_cfg) + "）");
+            Console.WriteLine("    --reserve=N   为其他程序保留的 CPU 百分比");
+            Console.WriteLine();
+            return 0;
+        }
+
+        if (running && !flags.Contains("force"))
+        {
+            Console.WriteLine("  [拒绝] AE 正在运行。它退出时会把偏好设置整份写回，现在的改动会被覆盖。");
+            Console.WriteLine("         请先完全退出 After Effects，或加 --force 强制写入。");
+            Console.WriteLine();
+            return 2;
+        }
+
+        bool changed = false;
+        if (mfr != null && int.TryParse(mfr, out int n) && n >= 1 && n <= 64)
+            changed |= prefs.Set("Concurrent Frame Rendering", "Number of Concurrent Frame Renders", n.ToString());
+        if (reserve != null && int.TryParse(reserve, out int r) && r >= 5 && r <= 90)
+            changed |= prefs.Set("Concurrent Frame Rendering", "Reserved CPU Power", r.ToString());
+
+        if (!changed)
+        {
+            Console.WriteLine("  没有产生变化。");
+            Console.WriteLine();
+            return 0;
+        }
+
+        string bak = prefs.Commit();
+        Console.WriteLine($"  已写入 {prefs.FilePath}");
+        Console.WriteLine($"  原文件备份 {bak}");
+        Console.WriteLine("  下次启动 AE 生效。");
+        Log.Write(_cfg.LogPath, $"ae prefs mfr={mfr} reserve={reserve}");
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdCache(bool clean, bool confirm)
+    {
+        var targets = new (string label, string path)[]
+        {
+            ("系统临时目录", Path.GetTempPath()),
+            ("Windows 临时目录", @"C:\Windows\Temp"),
+            ("memctl 临时区", _cfg.TempDir),
+            ("剪映 Cache", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JianyingPro", "User Data", "Cache")),
+            ("剪映 LVOPTmp", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JianyingPro", "User Data", "LVOPTmp")),
+            ("剪映 Log", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JianyingPro", "User Data", "Log")),
+            ("Adobe 媒体缓存", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Adobe", "Common", "Media Cache")),
+            ("Adobe 媒体缓存文件", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Adobe", "Common", "Media Cache Files"))
+        };
+
+        Console.WriteLine();
+        Console.WriteLine("缓存占用");
+        Report.Report.Rule();
+        double total = 0;
+        List<string> hits = new List<string>();
+        foreach (var t in targets)
+        {
+            if (!Directory.Exists(t.path)) continue;
+            double gb = DirSize(t.path) / 1073741824.0;
+            total += gb;
+            hits.Add(t.path);
+            Console.WriteLine($"  {t.label,-20} {gb,7:F2} GB   {t.path}");
+        }
+        if (hits.Count == 0) { Console.WriteLine("  没有发现可清理的缓存目录"); return 0; }
+        Report.Report.Rule();
+        Console.WriteLine($"  合计 {total:F2} GB");
+
+        if (!clean)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  加 --clean --yes 执行清理（只删缓存文件，不动工程和草稿）");
+            return 0;
+        }
+        if (!confirm)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  清理会删除上述目录里的文件，需要同时加 --yes 确认。");
+            return 0;
+        }
+
+        Console.WriteLine();
+        int removed = 0, failed = 0;
+        double freed = 0;
+        foreach (string dir in hits)
+        {
+            foreach (string f in SafeEnumerate(dir))
+            {
+                try
+                {
+                    long len = new FileInfo(f).Length;
+                    File.Delete(f);
+                    freed += len;
+                    removed++;
+                }
+                catch { failed++; }
+            }
+        }
+        Console.WriteLine($"  删除 {removed} 个文件，释放 {freed / 1073741824.0:F2} GB，{failed} 个被占用跳过");
+        Log.Write(_cfg.LogPath, $"cache clean removed={removed} freed={freed / 1048576.0:F0}MB");
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdApply(HashSet<string> flags)
+    {
+        bool all = flags.Contains("all");
+        Console.WriteLine();
+
+        if (all || flags.Contains("temp")) ApplyTemp();
+        if (all || flags.Contains("priority")) ApplyPriority();
+        if (all || flags.Contains("pagefile")) ApplyPagefile();
+        if (all || flags.Contains("autostart")) ApplyAutostart();
+
+        if (!all && flags.Count == 0)
+            Console.WriteLine("没有指定要应用的项：--temp --pagefile --priority --autostart --all");
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdUndo(HashSet<string> flags)
+    {
+        bool all = flags.Contains("all");
+        Console.WriteLine();
+        if (all || flags.Contains("temp")) UndoTemp();
+        if (all || flags.Contains("priority")) UndoPriority();
+        if (all || flags.Contains("pagefile")) UndoPagefile();
+        if (all || flags.Contains("autostart")) UndoAutostart();
+        if (!all && flags.Count == 0)
+            Console.WriteLine("没有指定要撤销的项：--temp --pagefile --priority --autostart --all");
+        Console.WriteLine();
+        return 0;
+    }
+
+    // ── TEMP 重定向 ────────────────────────────────────────────────
+
+    private static void ApplyTemp()
+    {
+        Directory.CreateDirectory(_cfg.TempDir);
+        string curTemp = RegQuery("TEMP");
+        _cfg.Saved.TempOriginal ??= curTemp;
+        _cfg.Saved.TmpOriginal ??= RegQuery("TMP");
+        _cfg.Saved.TempApplied = true;
+        _cfg.Save();
+
+        bool ok = RegSet("TEMP", _cfg.TempDir) & RegSet("TMP", _cfg.TempDir);
+        Broadcast();
+        Console.WriteLine(ok
+            ? $"  [完成] TEMP/TMP → {_cfg.TempDir}（新开的程序生效）"
+            : "  [失败] 需要管理员权限");
+        Console.WriteLine($"         原值已记录：{curTemp}");
+    }
+
+    private static void UndoTemp()
+    {
+        if (!_cfg.Saved.TempApplied)
+        {
+            Console.WriteLine("  [跳过] 未记录到 TEMP 改动");
+            return;
+        }
+        string t = string.IsNullOrEmpty(_cfg.Saved.TempOriginal)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local", "Temp")
+            : _cfg.Saved.TempOriginal;
+        RegSet("TEMP", t);
+        RegSet("TMP", t);
+        Broadcast();
+        _cfg.Saved.TempApplied = false;
+        _cfg.Save();
+        Console.WriteLine($"  [还原] TEMP/TMP → {t}");
+    }
+
+    private static string RegQuery(string name)
+    {
+        var r = Run("reg.exe", $"query \"HKCU\\Environment\" /v {name}");
+        foreach (string line in r.output.Split('\n'))
+        {
+            string s = line.Trim();
+            if (!s.StartsWith(name, StringComparison.OrdinalIgnoreCase)) continue;
+            string[] parts = s.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 3) return parts[^1];
+        }
+        return null;
+    }
+
+    private static bool RegSet(string name, string value)
+    {
+        var r = Run("reg.exe", $"add \"HKCU\\Environment\" /v {name} /t REG_EXPAND_SZ /d \"{value}\" /f");
+        return r.code == 0;
+    }
+
+    private static void Broadcast()
+    {
+        try
+        {
+            Native.SendMessageTimeout(new IntPtr(0xffff), 0x001A, IntPtr.Zero, "Environment",
+                0x0002, 3000, out _);
+        }
+        catch { }
+    }
+
+    // ── 策略对齐 / 撤销 ────────────────────────────────────────────
+
+    private static void ApplyPriority()
+    {
+        Governor gov = new Governor(_cfg);
+        Outcome o = gov.Tick(force: true);
+        int n = 0;
+        foreach (ActionRecord a in o.Result.Actions)
+        {
+            Console.WriteLine($"  [{a.Tag}] {a.Target,-20} {a.Reason}");
+            n++;
+        }
+        _cfg.Saved.PriorityApplied = true;
+        _cfg.Save();
+        Console.WriteLine($"  [完成] 当前阶段 {o.Phase}，共 {n} 项动作。");
+        if (n == 0) Console.WriteLine("         没有可动作的对象（可能权限不足）。");
+    }
+
+    private static void UndoPriority()
+    {
+        int n = 0;
+        foreach (Process p in Process.GetProcesses())
+        {
+            try
+            {
+                if (_cfg.IsProtected(p.ProcessName, null)) continue;
+                if (Native.SetMemoryPriority(p.Id, Native.MEMORY_PRIORITY_NORMAL, out _)) n++;
+                Native.SetPriority(p.Id, Native.NORMAL_PRIORITY_CLASS, out _);
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        _cfg.Saved.PriorityApplied = false;
+        _cfg.Save();
+        Console.WriteLine($"  [还原] {n} 个进程的内存优先级恢复正常。");
+    }
+
+    // ── 页文件 ────────────────────────────────────────────────────
+
+    private static string PickPagefileVolume()
+    {
+        string best = null;
+        long bestScore = -1;
+        foreach (DriveInfo d in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
+                if (!string.Equals(d.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase)) continue;
+                long free = d.AvailableFreeSpace / 1073741824;
+                if (free < 20) continue;
+                bool hdd = Native.IsSeekPenaltyDevice(d.Name[0]);
+                long score = hdd ? free / 4 : free;
+                if (score > bestScore) { bestScore = score; best = d.Name[..2]; }
+            }
+            catch { }
+        }
+        return best;
+    }
+
+    private static void ApplyPagefile()
+    {
+        string vol = PickPagefileVolume();
+        if (vol == null)
+        {
+            Console.WriteLine("  [失败] 找不到可用空间足够的 NTFS 盘");
+            return;
+        }
+
+        Snapshot s = Snapshot.Sample();
+        long size = Math.Max(32768, (long)Math.Ceiling(s.CommitUsedGB / 1024) * 1024 + 8192);
+        string path = vol + @"\pagefile.sys";
+
+        _cfg.Saved.PagefileOriginal ??= string.Join(";", AEPrefs.FindPagefiles());
+        _cfg.Saved.PagefileApplied = true;
+        _cfg.Save();
+
+        string script = $@"
+$ErrorActionPreference = 'Stop'
+$cs = Get-CimInstance Win32_ComputerSystem
+if ($cs.AutomaticManagedPagefile) {{ $cs | Set-CimInstance -Property @{{AutomaticManagedPagefile=$false}} | Out-Null }}
+$name = '{path}'
+$ex = Get-CimInstance Win32_PageFileSetting | Where-Object {{ $_.Name -eq $name }}
+if ($ex) {{ $ex | Set-CimInstance -Property @{{InitialSize={size};MaximumSize={size}}} | Out-Null }}
+else {{ New-CimInstance -ClassName Win32_PageFileSetting -Property @{{Name=$name;InitialSize={size};MaximumSize={size}}} | Out-Null }}
+Write-Output 'OK'
+";
+        var r = RunPowerShell(script);
+        if (r.output.Contains("OK"))
+        {
+            Console.WriteLine($"  [完成] 页文件 → {path}  固定 {size / 1024} GB，下次重启生效。");
+            Console.WriteLine("         固定大小可避免边剪边扩造成的停顿。");
+        }
+        else
+        {
+            Console.WriteLine("  [失败] " + r.output.Trim());
+        }
+    }
+
+    private static void UndoPagefile()
+    {
+        string script = @"
+$ErrorActionPreference = 'Stop'
+Get-CimInstance Win32_PageFileSetting | Remove-CimInstance
+$cs = Get-CimInstance Win32_ComputerSystem
+$cs | Set-CimInstance -Property @{AutomaticManagedPagefile=$true} | Out-Null
+Write-Output 'OK'
+";
+        var r = RunPowerShell(script);
+        _cfg.Saved.PagefileApplied = false;
+        _cfg.Save();
+        Console.WriteLine(r.output.Contains("OK")
+            ? "  [还原] 页文件交回 Windows 自动管理，重启后完全恢复。"
+            : "  [失败] " + r.output.Trim());
+    }
+
+    // ── 自启 ──────────────────────────────────────────────────────
+
+    private static string ExePath
+    {
+        get
+        {
+            try { return Process.GetCurrentProcess().MainModule.FileName; }
+            catch { return Path.Combine(_cfg.ToolDir, "memctl.exe"); }
+        }
+    }
+
+    private static void ApplyAutostart()
+    {
+        string tr = $"\"{ExePath}\" daemon";
+        var r = Run("schtasks.exe", $"/Create /TN memctl /TR {tr} /SC ONLOGON /RL HIGHEST /F");
+        if (r.code == 0)
+        {
+            _cfg.Saved.AutostartApplied = true;
+            _cfg.Save();
+            Console.WriteLine("  [完成] 已注册登录自启：任务计划程序 → memctl");
+        }
+        else
+        {
+            Console.WriteLine("  [失败] 注册自启需要管理员权限：" + r.output.Trim());
+        }
+    }
+
+    private static void UndoAutostart()
+    {
+        var r = Run("schtasks.exe", "/Delete /TN memctl /F");
+        _cfg.Saved.AutostartApplied = false;
+        _cfg.Save();
+        Console.WriteLine(r.code == 0 ? "  [还原] 已移除自启任务" : "  [跳过] 没有找到自启任务");
+    }
+
+    // ── 工具 ──────────────────────────────────────────────────────
+
+    private static string Wrap(string text, int width, string indent)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= width) return text ?? "";
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        bool first = true;
+        while (pos < text.Length)
+        {
+            int take = Math.Min(width, text.Length - pos);
+            if (!first) sb.Append("\n" + indent);
+            sb.Append(text.Substring(pos, take));
+            pos += take;
+            first = false;
+        }
+        return sb.ToString();
+    }
+
+    private static (int code, string output) Run(string exe, string args)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(exe, args)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            using Process p = Process.Start(psi);
+            string o = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+            p.WaitForExit(60000);
+            return (p.HasExited ? p.ExitCode : -1, o);
+        }
+        catch (Exception ex) { return (-1, ex.Message); }
+    }
+
+    private static (int code, string output) RunPowerShell(string script)
+    {
+        string file = Path.Combine(_cfg.ToolDir, "_op.ps1");
+        try
+        {
+            Directory.CreateDirectory(_cfg.ToolDir);
+            File.WriteAllText(file, script, new UTF8Encoding(true));
+        }
+        catch (Exception ex) { return (-1, ex.Message); }
+        try
+        {
+            return Run("powershell.exe", $"-NoProfile -ExecutionPolicy Bypass -File \"{file}\"");
+        }
+        finally
+        {
+            try { File.Delete(file); } catch { }
+        }
+    }
+
+    private static long DirSize(string dir)
+    {
+        long sum = 0;
+        foreach (string f in SafeEnumerate(dir))
+        {
+            try { sum += new FileInfo(f).Length; } catch { }
+        }
+        return sum;
+    }
+
+    private static IEnumerable<string> SafeEnumerate(string dir)
+    {
+        Stack<string> stack = new Stack<string>();
+        stack.Push(dir);
+        while (stack.Count > 0)
+        {
+            string cur = stack.Pop();
+            string[] files = Array.Empty<string>();
+            string[] subs = Array.Empty<string>();
+            try { files = Directory.GetFiles(cur); } catch { }
+            try { subs = Directory.GetDirectories(cur); } catch { }
+            foreach (string f in files) yield return f;
+            foreach (string s in subs) stack.Push(s);
+        }
+    }
+}

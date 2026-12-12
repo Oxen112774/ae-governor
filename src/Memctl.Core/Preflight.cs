@@ -1,0 +1,90 @@
+using memctl.Probe;
+
+namespace memctl.Core;
+
+/// <summary>
+/// 渲染前预检。全部基于可观测事实，不做体积估算之类的猜测——
+/// 猜错了反而会误导用户。
+/// </summary>
+public static class Preflight
+{
+    /// <summary>推荐并发路数：线程数的四分之一最稳，插件越重越该往下压。</summary>
+    public static int RecommendFrames(Config cfg)
+    {
+        int threads = Environment.ProcessorCount;
+        int n = Math.Max(2, threads / 4);
+        return Math.Min(n, Math.Max(2, cfg.MaxConcurrentFrames));
+    }
+
+    public static List<ActionRecord> Check(Config cfg, Snapshot s, AeSignals ae, AEPrefs prefs)
+    {
+        List<ActionRecord> list = new List<ActionRecord>();
+
+        void Add(string reason, bool blocking = false) =>
+            list.Add(new ActionRecord
+            {
+                Kind = ActionKind.Preflight,
+                Target = "",
+                Reason = reason,
+                Blocking = blocking
+            });
+
+        // 1. 并发渲染路数——这是 AE 内存放大的头号来源
+        if (prefs != null)
+        {
+            string on = prefs.Get("Concurrent Frame Rendering", "Enable Concurrent Frame Renders");
+            string n = prefs.Get("Concurrent Frame Rendering", "Number of Concurrent Frame Renders");
+            bool enabled = on == "01" || on == "1";
+            int recommend = RecommendFrames(cfg);
+
+            if (enabled && (n == "-1" || string.IsNullOrEmpty(n)))
+                Add($"并发渲染是自动模式，会在 {Environment.ProcessorCount} 线程上开到约 {Math.Max(2, Environment.ProcessorCount - 2)} 路。" +
+                    $"建议改成固定 {recommend} 路：memctl ae --mfr={recommend}");
+            else if (enabled && int.TryParse(n, out int cur) && cur > recommend * 2)
+                Add($"并发渲染设成 {cur} 路，超过建议值 {recommend} 的两倍，插件每路各持帧缓存，内存是按路数叠加的。" +
+                    $"建议 memctl ae --mfr={recommend}");
+            else if (!enabled)
+                Add("并发渲染已关闭，渲染会慢一些，但内存占用最可控。");
+        }
+
+        // 2. 提交内存余量
+        if (s.CommitFreeGB < cfg.MinCommitHeadroomGB)
+            Add($"提交内存只剩 {s.CommitFreeGB:F1} GB（低于 {cfg.MinCommitHeadroomGB:F1} GB 的警戒线）。" +
+                "现在开渲有较大概率直接抛内存错误。", blocking: true);
+
+        // 3. 物理可用
+        if (s.AvailGB < 1.0)
+            Add($"物理内存可用只有 {s.AvailGB:F2} GB。渲染第一帧就可能开始剧烈换页。", blocking: true);
+
+        // 4. 各盘剩余空间
+        foreach (DriveInfo d in DriveInfo.GetDrives())
+        {
+            try
+            {
+                if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
+                double free = d.AvailableFreeSpace / 1073741824.0;
+                if (free < cfg.MinDiskFreeGB)
+                    Add($"{d.Name} 只剩 {free:F1} GB。如果输出或缓存落在这个盘上，中途写盘失败会直接毁掉整段渲染。",
+                        blocking: free < 2);
+            }
+            catch { }
+        }
+
+        // 5. 页文件位置
+        string[] pfs = AEPrefs.FindPagefiles();
+        foreach (string pf in pfs)
+        {
+            if (Native.IsSeekPenaltyDevice(pf[0]))
+                Add($"页文件在机械盘 {pf} 上。渲染时内存一旦不够，换页就是纯等待。");
+        }
+
+        // 6. 插件规模
+        int plugs = AEPrefs.CountPlugins(AEPrefs.FindSupportFiles(cfg));
+        if (plugs >= cfg.PluginWarnCount)
+            Add($"装了 {plugs} 个插件。插件不是线性叠加的：每个都可能在渲染时要求自己的缓冲区，" +
+                $"每多一路并发就多一份。");
+
+        if (list.Count == 0) Add("没有发现渲染前需要处理的问题。");
+        return list;
+    }
+}

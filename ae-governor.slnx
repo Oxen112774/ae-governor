@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Memctl.Cli/Memctl.Cli.csproj" />
+    <Project Path="src/Memctl.Core/Memctl.Core.csproj" />
+    <Project Path="src/Memctl.Tray/Memctl.Tray.csproj" />
+  </Folder>
+</Solution>
