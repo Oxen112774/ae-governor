@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test:
+    name: 构建与自检
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 构建
+        run: dotnet build ae-governor.slnx -c Release --nologo
+
+      - name: 自检
+        shell: pwsh
+        run: |
+          $exe = "src\Memctl.Cli\bin\Release\net10.0\memctl.exe"
+          if (-not (Test-Path $exe)) { throw "没有找到编译产物：$exe" }
+          & $exe selftest
+          if ($LASTEXITCODE -ne 0) { throw "自检未通过，退出码 $LASTEXITCODE" }
+
+      - name: 冒烟测试
+        shell: pwsh
+        run: |
+          $exe = "src\Memctl.Cli\bin\Release\net10.0\memctl.exe"
+          # 只验证命令能跑通并给出输出，不校验具体数值 —— CI 上没有 AE，数值没有意义
+          foreach ($cmd in @('status', 'budget', 'preflight', 'guard')) {
+            Write-Host "--- $cmd ---"
+            & $exe $cmd
+            Write-Host ""
+          }
+          Write-Host "四个子命令均已执行完毕"

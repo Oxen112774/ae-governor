@@ -1,5 +1,7 @@
 # memctl
 
+[![CI](https://github.com/Oxen112774/ae-governor/actions/workflows/ci.yml/badge.svg)](https://github.com/Oxen112774/ae-governor/actions/workflows/ci.yml)
+
 给 After Effects 用的全过程内存调度器 + 内存预算评估。Windows 平台，不注入 AE、不杀进程、不改系统缓存。
 
 它回答两个问题：
