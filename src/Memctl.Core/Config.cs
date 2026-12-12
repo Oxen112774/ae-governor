@@ -15,6 +15,23 @@ public sealed class SavedState
     public string PagefileOriginal { get; set; }
 }
 
+/// <summary>
+/// 一条路径的解析结果。除了路径本身，还要带"这个值是哪来的、为什么不可用"，
+/// 否则用户看到的只是一个猜出来的目录，出了问题无从判断。
+/// </summary>
+public sealed class PathChoice
+{
+    public string Path;
+
+    /// <summary>「默认探测」或「用户指定」，打印配置来源用。</summary>
+    public string Source;
+
+    /// <summary>非空表示这条路径不可用及原因。调用方据此跳过或回退，不许静默吞掉。</summary>
+    public string Warning;
+
+    public bool Usable => string.IsNullOrEmpty(Warning);
+}
+
 public sealed class Config
 {
     /// <summary>工作根目录。缓存、临时文件、日志都在这里。</summary>
@@ -31,8 +48,19 @@ public sealed class Config
         "Resolve", "vegas", "vegascine", "EDIUS", "CapCut", "HitFilm", "Affinity"
     };
 
-    /// <summary>AE 安装根目录，用来找 Support Files 与插件目录。</summary>
-    public string[] AeRoots { get; set; } = { @"D:\AE", @"C:\Program Files\Adobe" };
+    private static readonly string[] DefaultAeRoots = { @"D:\AE", @"C:\Program Files\Adobe" };
+
+    /// <summary>
+    /// AE 安装根目录，用来找 Support Files 与插件目录。
+    /// 特殊版本/绿色版常装在 D:\AE、E:\软件 这类地方，所以这一项必须可追加而不是写死。
+    /// </summary>
+    public string[] AeRoots { get; set; } = DefaultAeRoots.ToArray();
+
+    /// <summary>
+    /// 偏好目录覆盖（指向「After Effects」那一层，即各版本号目录的父目录）。
+    /// 为空走默认探测；绿色版会把偏好目录重定向，只能靠这一项纠正。
+    /// </summary>
+    public string PrefsDir { get; set; }
 
     /// <summary>任何情况下都不碰的进程。</summary>
     public string[] Protect { get; set; } =
@@ -120,6 +148,112 @@ public sealed class Config
         return false;
     }
 
+    // ── 路径解析：所有命令都从这里取值，不许各自拼 -- ──────────────────
+
+    /// <summary>默认偏好根：%APPDATA%\Adobe\After Effects，其下是 26.0 这类版本号目录。</summary>
+    public static string DefaultPrefsRoot => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "Adobe", "After Effects");
+
+    /// <summary>
+    /// 解析偏好根目录。用户覆盖优先；覆盖不可用时回退默认探测并带上原因——
+    /// 绿色版装到别处、用户手抄错路径都是常态，静默回退会让人以为覆盖生效了。
+    /// </summary>
+    public PathChoice ResolvePrefsRoot()
+    {
+        if (!string.IsNullOrWhiteSpace(PrefsDir))
+        {
+            string p = PrefsDir.Trim().TrimEnd('\\', '/');
+            string warn = CheckDir(p);
+            if (warn == null) return new PathChoice { Path = p, Source = "用户指定" };
+            return new PathChoice
+            {
+                Path = DefaultPrefsRoot,
+                Source = "默认探测（用户指定的 " + p + " 不可用）",
+                Warning = "偏好目录覆盖不可用：" + warn + "，已回退默认探测"
+            };
+        }
+
+        string def = DefaultPrefsRoot;
+        string defWarn = CheckDir(def);
+        return new PathChoice
+        {
+            Path = def,
+            Source = "默认探测",
+            Warning = defWarn == null ? null : "默认偏好目录不可用：" + defWarn
+        };
+    }
+
+    /// <summary>解析安装根目录列表：去重、标注来源，不存在的也留着（附告警）方便排错。</summary>
+    public List<PathChoice> ResolveAeRoots()
+    {
+        List<PathChoice> list = new List<PathChoice>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string raw in AeRoots ?? Array.Empty<string>())
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string p = raw.Trim().TrimEnd('\\', '/');
+            if (!seen.Add(p)) continue;
+
+            bool isDefault = false;
+            foreach (string d in DefaultAeRoots)
+                if (string.Equals(d.TrimEnd('\\'), p, StringComparison.OrdinalIgnoreCase)) { isDefault = true; break; }
+
+            list.Add(new PathChoice
+            {
+                Path = p,
+                Source = isDefault ? "默认探测" : "用户指定",
+                Warning = CheckDir(p)
+            });
+        }
+
+        // 配置里一条都没有时不能什么都不查，否则等于把默认值弄丢了
+        if (list.Count == 0)
+        {
+            foreach (string d in DefaultAeRoots)
+                list.Add(new PathChoice { Path = d, Source = "默认探测", Warning = CheckDir(d) });
+        }
+        return list;
+    }
+
+    /// <summary>目录可用性检查。真读一次目录项，权限问题只有在枚举时才会暴露。</summary>
+    private static string CheckDir(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "路径为空";
+            if (!Directory.Exists(path)) return "目录不存在";
+            using (var e = Directory.EnumerateFileSystemEntries(path).GetEnumerator())
+                e.MoveNext();
+            return null;
+        }
+        catch (Exception ex) { return "目录不可读（" + ex.Message + "）"; }
+    }
+
+    /// <summary>
+    /// 解析一份配置文本。解析失败返回 null 由调用方兜底成默认配置。
+    /// 缺键（旧配置文件）时这里补齐默认值——向后兼容就落在这个方法上。
+    /// </summary>
+    public static Config Parse(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            Config cfg = JsonSerializer.Deserialize<Config>(json, Opts);
+            if (cfg == null) return null;
+
+            Config d = new Config();
+            cfg.Saved ??= new SavedState();
+            cfg.Phase ??= new PhaseThresholds();
+            cfg.Editors ??= d.Editors;
+            cfg.Protect ??= d.Protect;
+            cfg.AeRoots ??= d.AeRoots;
+            return cfg;
+        }
+        catch { return null; }
+    }
+
     public static Config Load()
     {
         string root = Environment.GetEnvironmentVariable("MEMCTL_ROOT");
@@ -130,14 +264,11 @@ public sealed class Config
         Config cfg = null;
         try
         {
-            if (File.Exists(probe))
-                cfg = JsonSerializer.Deserialize<Config>(File.ReadAllText(probe), Opts);
+            if (File.Exists(probe)) cfg = Parse(File.ReadAllText(probe));
         }
         catch { }
 
         cfg ??= new Config();
-        cfg.Saved ??= new SavedState();
-        cfg.Phase ??= new PhaseThresholds();
         if (!string.IsNullOrWhiteSpace(root)) cfg.Root = root;
         cfg.Save();
         return cfg;

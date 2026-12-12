@@ -90,3 +90,31 @@ public sealed class PhaseMachine
         _enteredAt = DateTime.UtcNow;
     }
 }
+
+/// <summary>
+/// 阶段的中文名与颜色键。命令行和面板共用这一份，
+/// 否则同一个阶段在两个地方会有两种叫法，用户没法把面板和终端对上。
+/// </summary>
+public static class PhaseNames
+{
+    public static string Text(Phase p) => p switch
+    {
+        Phase.Idle => "空闲（AE 未运行）",
+        Phase.Launching => "启动 · 加载插件",
+        Phase.Steady => "编辑 · 常规工作",
+        Phase.Caching => "预览 · 正在吃内存缓存",
+        Phase.Rendering => "渲染 / 导出 · 峰值段",
+        _ => "未知"
+    };
+
+    /// <summary>页面 CSS 用的键（中文不适合当类名）。</summary>
+    public static string Key(Phase p) => p switch
+    {
+        Phase.Idle => "idle",
+        Phase.Launching => "launching",
+        Phase.Steady => "steady",
+        Phase.Caching => "caching",
+        Phase.Rendering => "rendering",
+        _ => "idle"
+    };
+}

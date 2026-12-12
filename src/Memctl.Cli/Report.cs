@@ -34,12 +34,12 @@ public static class Report
 
     public static (string text, ConsoleColor color) PhaseText(Phase p) => p switch
     {
-        Phase.Idle => ("空闲（AE 未运行）", ConsoleColor.DarkGray),
-        Phase.Launching => ("启动 · 加载插件", ConsoleColor.Yellow),
-        Phase.Steady => ("编辑 · 常规工作", ConsoleColor.Green),
-        Phase.Caching => ("预览 · 正在吃内存缓存", ConsoleColor.Cyan),
-        Phase.Rendering => ("渲染 / 导出 · 峰值段", ConsoleColor.Red),
-        _ => ("未知", ConsoleColor.Gray)
+        Phase.Idle => (PhaseNames.Text(Phase.Idle), ConsoleColor.DarkGray),
+        Phase.Launching => (PhaseNames.Text(Phase.Launching), ConsoleColor.Yellow),
+        Phase.Steady => (PhaseNames.Text(Phase.Steady), ConsoleColor.Green),
+        Phase.Caching => (PhaseNames.Text(Phase.Caching), ConsoleColor.Cyan),
+        Phase.Rendering => (PhaseNames.Text(Phase.Rendering), ConsoleColor.Red),
+        _ => (PhaseNames.Text(p), ConsoleColor.Gray)
     };
 
     public sealed class GroupRow

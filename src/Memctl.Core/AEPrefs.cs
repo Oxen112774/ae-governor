@@ -1,4 +1,5 @@
 using System.Text;
+using memctl.Core;
 
 namespace memctl;
 
@@ -19,56 +20,77 @@ public sealed class AEPrefs
 
     public static AEPrefs Find(Config cfg)
     {
-        string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "Adobe", "After Effects");
-        if (!Directory.Exists(root)) return null;
-
-        // 取版本号最大的子目录
-        string best = null;
-        System.Version vBest = new System.Version(0, 0);
-        foreach (string d in Directory.GetDirectories(root))
+        foreach (string dir in VersionDirs(cfg))
         {
-            string name = Path.GetFileName(d);
-            if (!System.Version.TryParse(name, out System.Version v)) continue;
-            if (v > vBest) { vBest = v; best = d; }
-        }
-        if (best == null) return null;
+            string main = PickMainFile(dir);
+            if (main == null) continue;
 
-        // 主偏好文件形如「... 26.0 设置.txt」或「... 26.0 Prefs.txt」，
-        // 同目录下还有 -effects / -paint / -indep-* 等分项文件，必须只认主文件。
-        string[] txts = Directory.GetFiles(best, "*.txt");
-        string main = null;
+            AEPrefs p = new AEPrefs { FilePath = main, AeVersion = Path.GetFileName(dir) };
+            p.Load();
+            return p;
+        }
+        return null;
+    }
+
+    /// <summary>按解析出的偏好根（用户覆盖优先）列出各版本目录，版本号从大到小。</summary>
+    public static List<string> VersionDirs(Config cfg)
+    {
+        PathChoice root = cfg.ResolvePrefsRoot();
+        return VersionDirs(root.Path);
+    }
+
+    public static List<string> VersionDirs(string root)
+    {
+        List<string> list = new List<string>();
+        if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return list;
+
+        List<(System.Version v, string dir)> found = new List<(System.Version v, string dir)>();
+        try
+        {
+            foreach (string d in Directory.GetDirectories(root))
+            {
+                if (!System.Version.TryParse(Path.GetFileName(d), out System.Version v)) continue;
+                found.Add((v, d));
+            }
+        }
+        catch { }
+
+        found.Sort((a, b) => b.v.CompareTo(a.v));
+        foreach (var f in found) list.Add(f.dir);
+        return list;
+    }
+
+    /// <summary>
+    /// 在一个版本目录里挑出主偏好文件。文件名随语言变：「... 设置.txt」/「... Prefs.txt」，
+    /// 同目录还有 -effects / -paint / -indep-* 等分项文件，必须只认主文件。
+    /// </summary>
+    public static string PickMainFile(string dir)
+    {
+        string[] txts;
+        try { txts = Directory.GetFiles(dir, "*.txt"); }
+        catch { return null; }
+
         foreach (string f in txts)
         {
             string n = Path.GetFileNameWithoutExtension(f);
             if (n.EndsWith(" 设置", StringComparison.OrdinalIgnoreCase) ||
                 n.EndsWith(" Prefs", StringComparison.OrdinalIgnoreCase) ||
                 n.Equals("Prefs", StringComparison.OrdinalIgnoreCase))
-            {
-                main = f;
-                break;
-            }
+                return f;
         }
-        if (main == null)
-        {
-            foreach (string f in txts)
-            {
-                string n = Path.GetFileName(f);
-                if (n.Contains("Prefs", StringComparison.OrdinalIgnoreCase) ||
-                    n.Contains("设置", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (n.Contains("indep", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (n.Contains("MC Prefs", StringComparison.OrdinalIgnoreCase)) continue;
-                    main = f;
-                    break;
-                }
-            }
-        }
-        if (main == null) return null;
 
-        AEPrefs p = new AEPrefs { FilePath = main, AeVersion = Path.GetFileName(best) };
-        p.Load();
-        return p;
+        foreach (string f in txts)
+        {
+            string n = Path.GetFileName(f);
+            if (n.Contains("Prefs", StringComparison.OrdinalIgnoreCase) ||
+                n.Contains("设置", StringComparison.OrdinalIgnoreCase))
+            {
+                if (n.Contains("indep", StringComparison.OrdinalIgnoreCase)) continue;
+                if (n.Contains("MC Prefs", StringComparison.OrdinalIgnoreCase)) continue;
+                return f;
+            }
+        }
+        return null;
     }
 
     public void Load()
@@ -219,22 +241,11 @@ public sealed class AEPrefs
         return found.ToArray();
     }
 
-    /// <summary>找到 AE 安装目录下的 Support Files。</summary>
-    public static string FindSupportFiles(Config cfg)
-    {
-        foreach (string root in cfg.AeRoots)
-        {
-            if (!Directory.Exists(root)) continue;
-            foreach (string d in Directory.GetDirectories(root))
-            {
-                string n = Path.GetFileName(d);
-                if (!n.Contains("After Effects")) continue;
-                string sf = Path.Combine(d, "Support Files");
-                if (Directory.Exists(sf)) return sf;
-            }
-        }
-        return null;
-    }
+    /// <summary>
+    /// 找到 AE 安装目录下的 Support Files。线索按可靠程度排：注册表登记的真实安装路径、
+    /// 正在运行的进程、配置里的安装根目录。特殊版本经常没写进配置，前两条比根目录更准。
+    /// </summary>
+    public static string FindSupportFiles(Config cfg) => AePaths.KnownSupportFiles(cfg);
 
     public static int CountPlugins(string supportFiles)
     {

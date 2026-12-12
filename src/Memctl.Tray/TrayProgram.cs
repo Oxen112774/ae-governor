@@ -50,6 +50,8 @@ internal sealed class TrayContext : ApplicationContext
     private volatile bool _running = true;
     private DateTime _lastAlert = DateTime.MinValue;
     private StatusForm _statusForm;
+    /// <summary>面板服务。第一次点「打开面板」时启动，之后只开浏览器，不再起第二个监听。</summary>
+    private UiServer _panel;
 
     /// <summary>未响应计数与"同一次卡死只提示一次"的状态。</summary>
     private readonly HungWatcher _hung = new();
@@ -87,6 +89,7 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
 
         _menu.Items.Add(Item("查看状态", () => OpenStatus()));
+        _menu.Items.Add(Item("打开面板", OpenPanel));
         _menu.Items.Add(Item("立即回收一轮", TrimNow));
         _menu.Items.Add(Item("渲染前预检", RunPreflight));
 
@@ -110,14 +113,29 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(Item("退出", ExitApp));
 
-        _icon = new NotifyIcon
+        // NotifyIcon 的创建和 Visible 赋值是两处可能抛异常的地方（图标资源、资源管理器未就绪、
+        // 会话被锁等）。以前这里在对象初始化器里直接 Visible=true，一抛异常整个托盘静默消失，
+        // 用户只会看到"双击没反应"。现在分开写并把失败喊出来。
+        NotifyIcon icon = null;
+        try
         {
-            Icon = _icons[Phase.Idle],
-            Text = "memctl · 启动中",
-            Visible = true,
-            ContextMenuStrip = _menu
-        };
-        _icon.DoubleClick += (_, _) => OpenStatus();
+            icon = new NotifyIcon
+            {
+                Icon = _icons[Phase.Idle],
+                Text = "memctl · 启动中",
+                ContextMenuStrip = _menu
+            };
+            icon.DoubleClick += (_, _) => OpenStatus();
+            icon.Visible = true;
+        }
+        catch (Exception ex)
+        {
+            try { icon?.Dispose(); } catch { }
+            ReportTrayFailure(ex);
+            Environment.Exit(1);
+            return;
+        }
+        _icon = icon;
 
         Thread worker = new Thread(Work) { IsBackground = true, Name = "memctl-governor" };
         worker.Start();
@@ -127,6 +145,18 @@ internal sealed class TrayContext : ApplicationContext
         _ui.Start();
 
         SyncIntentMenu();
+
+        // 只弹这一次：托盘图标本身没有存在感（还可能被折叠进溢出区），
+        // 不说一句用户不会知道自己到底装上没有。
+        try
+        {
+            _icon.ShowBalloonTip(6000, "memctl 已在托盘运行", "右键圆点打开菜单", ToolTipIcon.Info);
+            Log.Write(_cfg.LogPath, "tray 已驻留托盘");
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "tray 启动气泡失败：" + ex.Message);
+        }
     }
 
     private static ToolStripMenuItem Item(string text, Action action) =>
@@ -392,6 +422,53 @@ internal sealed class TrayContext : ApplicationContext
         _statusForm.Activate();
     }
 
+    /// <summary>
+    /// 打开本机面板。启动逻辑与 `memctl ui` 共用 UiServer.TryStart，
+    /// 不在托盘里复制一份端口顺延和绑定代码——两份迟早会有一份不对。
+    /// </summary>
+    private void OpenPanel()
+    {
+        try
+        {
+            if (_panel == null)
+            {
+                _panel = UiServer.TryStart(_cfg, out string error);
+                if (_panel == null)
+                {
+                    Log.Write(_cfg.LogPath, "tray 面板启动失败：" + error);
+                    MessageBox.Show(error, "面板没能启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                Log.Write(_cfg.LogPath, "tray 面板 " + _panel.Url);
+            }
+            UiServer.OpenBrowser(_panel.Url);
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "tray 面板异常：" + ex.Message);
+            MessageBox.Show(ex.Message, "面板没能启动", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>
+    /// 托盘起不来必须喊出来。这是 WinExe，没有控制台可看，所以三路同时打：
+    /// 日志、消息框、以及被终端附上时的 stderr（VS/终端里调试能看到）。
+    /// </summary>
+    private void ReportTrayFailure(Exception ex)
+    {
+        string message = "托盘图标创建失败：" + ex.GetType().Name + "：" + ex.Message;
+        Log.Write(_cfg.LogPath, message);
+        try { Console.Error.WriteLine(message); } catch { }
+        try
+        {
+            MessageBox.Show(message + Environment.NewLine + Environment.NewLine +
+                "日志已写入：" + _cfg.LogPath + Environment.NewLine +
+                "需要看实时读数可以直接用 memctl ui 或 memctl watch。",
+                "memctl 未能驻留托盘", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        catch { }
+    }
+
     private void TogglePause()
     {
         _paused = !_paused;
@@ -515,6 +592,7 @@ internal sealed class TrayContext : ApplicationContext
     {
         _running = false;
         _ui.Stop();
+        try { _panel?.Stop(); } catch { }
         _icon.Visible = false;
         _icon.Dispose();
         ExitThread();

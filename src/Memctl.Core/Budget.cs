@@ -42,9 +42,19 @@ public static class Budget
 
     public static BudgetReport Evaluate(Config cfg, Snapshot s, BudgetRequest req)
     {
+        double total = s != null && s.TotalGB > 0 ? s.TotalGB : 16;
+        return Evaluate(cfg, total, req);
+    }
+
+    /// <summary>
+    /// 按已知的总内存评估。抽成单独入口是为了让面板与自检能喂同一组输入：
+    /// 页面拿到的初值和命令行的数字必须出自同一段代码，否则两边会各说一套。
+    /// </summary>
+    public static BudgetReport Evaluate(Config cfg, double totalGB, BudgetRequest req)
+    {
         BudgetReport r = new BudgetReport();
 
-        r.TotalGB = s != null && s.TotalGB > 0 ? s.TotalGB : 16;
+        r.TotalGB = totalGB > 0 ? totalGB : 16;
         // 系统地板：Windows 自己 + 输入法 + 显卡驱动常驻。经验值，占总量 18% 且不低于配置下限。
         r.ReserveGB = Math.Max(cfg.ReserveFloorGB, r.TotalGB * 0.18);
         // 上限取 70%：即使内存全空，也不该指望 AE 能吃掉九成

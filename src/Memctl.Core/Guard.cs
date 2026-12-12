@@ -324,7 +324,7 @@ public static class Guard
         try { prefs = AEPrefs.Find(cfg); } catch { }
 
         rep.PrefsPath = prefs?.FilePath;
-        rep.VersionDir = prefs != null ? Path.GetDirectoryName(prefs.FilePath) : FindVersionDir();
+        rep.VersionDir = prefs != null ? Path.GetDirectoryName(prefs.FilePath) : FindVersionDir(cfg);
         rep.AeVersion = prefs?.AeVersion ?? (rep.VersionDir == null ? null : Path.GetFileName(rep.VersionDir));
         rep.AeRunning = IsAeRunning();
 
@@ -369,23 +369,16 @@ public static class Guard
         });
     }
 
-    /// <summary>偏好文件里找不到主文件时，仍然按版本号子目录去做目录类检查。</summary>
-    private static string FindVersionDir()
+    /// <summary>
+    /// 偏好文件里找不到主文件时，仍然按版本号子目录去做目录类检查。
+    /// 根目录从 Config 解析（用户覆盖优先），不在这里重复探测。
+    /// </summary>
+    private static string FindVersionDir(Config cfg)
     {
         try
         {
-            string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "Adobe", "After Effects");
-            if (!Directory.Exists(root)) return null;
-
-            string best = null;
-            System.Version vBest = new System.Version(0, 0);
-            foreach (string d in Directory.GetDirectories(root))
-            {
-                if (!System.Version.TryParse(Path.GetFileName(d), out System.Version v)) continue;
-                if (v > vBest) { vBest = v; best = d; }
-            }
-            return best;
+            List<string> dirs = AEPrefs.VersionDirs(cfg);
+            return dirs.Count > 0 ? dirs[0] : null;
         }
         catch { return null; }
     }

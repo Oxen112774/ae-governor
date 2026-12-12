@@ -65,6 +65,14 @@ internal static class Program
                     return CmdApply(flags);
                 case "undo":
                     return CmdUndo(flags);
+                case "ui":
+                    return CmdUi(flags);
+                case "detect":
+                    return CmdDetect();
+                case "config":
+                    return CmdConfig(rawArgs.Skip(1).ToArray());
+                case "diag":
+                    return CmdDiag();
                 case "selftest":
                     return SelfTest.Run();
                 case "help":
@@ -107,6 +115,13 @@ internal static class Program
         Console.WriteLine("  memctl apply [选项]           写入系统级调整");
         Console.WriteLine("     --temp / --pagefile / --priority / --autostart / --all");
         Console.WriteLine("  memctl undo  [选项]           撤销上面的调整");
+        Console.WriteLine("  memctl ui [--no-open]         本机可视化面板（只监听 127.0.0.1，自动开浏览器）");
+        Console.WriteLine("  memctl detect                 扫固定磁盘找 AfterFX.exe 与偏好目录候选");
+        Console.WriteLine("  memctl config                 打印当前安装/偏好路径与来源");
+        Console.WriteLine("     --ae-root <路径>           追加 AE 安装根目录（特殊版本装在别处时用）");
+        Console.WriteLine("     --prefs-dir <路径>         覆盖偏好根目录（偏好被重定向时用）");
+        Console.WriteLine("     --clear                    清除偏好目录覆盖，回到默认探测");
+        Console.WriteLine("  memctl diag                   导出诊断报告（纯文本，可转发）");
         Console.WriteLine("  memctl selftest               跑内置自检");
         Console.WriteLine();
         Console.WriteLine("  配置  " + _cfg.ConfigPath);
@@ -589,6 +604,301 @@ internal static class Program
         if (!all && flags.Count == 0)
             Console.WriteLine("没有指定要撤销的项：--temp --pagefile --priority --autostart --all");
         Console.WriteLine();
+        return 0;
+    }
+
+    // ── 面板 / 路径 / 诊断 ────────────────────────────────────────
+
+    /// <summary>
+    /// 本机面板。前台常驻直到 Ctrl+C——面板的采样线程跟着这个进程活，
+    /// 一按 Ctrl+C 就关监听，不会留下一个还在吃采样开销的孤儿。
+    /// </summary>
+    private static int CmdUi(HashSet<string> flags)
+    {
+        UiServer server = UiServer.TryStart(_cfg, out string error);
+        if (server == null)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine(error);
+            Console.ResetColor();
+            return 1;
+        }
+
+        Console.WriteLine();
+        Report.Report.Head("本机面板");
+        Report.Report.Rule();
+        Console.WriteLine("  地址   " + server.Url);
+        Console.WriteLine("  监听   127.0.0.1:" + server.Port + "   只对本机开放，局域网访问不到");
+        Console.WriteLine("  退出   Ctrl+C");
+        Report.Report.Rule();
+
+        if (!flags.Contains("no-open"))
+            Console.WriteLine(UiServer.OpenBrowser(server.Url)
+                ? "  已在默认浏览器打开。"
+                : "  没能自动打开浏览器，请手动访问上面的地址。");
+        Console.WriteLine();
+
+        Log.Write(_cfg.LogPath, "ui " + server.Url);
+
+        while (!_stop) Thread.Sleep(200);
+
+        server.Stop();
+        Log.Write(_cfg.LogPath, "ui 已停止");
+        Console.WriteLine("  面板已停止。");
+        return 0;
+    }
+
+    private static int CmdDetect()
+    {
+        Console.WriteLine();
+        Report.Report.Head("AE 安装与偏好探测");
+        Report.Report.Rule();
+
+        PathChoice cur = _cfg.ResolvePrefsRoot();
+        Console.WriteLine("  当前偏好根   " + cur.Path + "   [" + cur.Source + "]");
+        if (!string.IsNullOrEmpty(cur.Warning))
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine("  警告         " + cur.Warning);
+            Console.ResetColor();
+        }
+        Console.WriteLine("  正在定点扫描固定磁盘的常见安装目录（每个盘再下探两层、最多 " +
+                          AePaths.MaxScanDirs + " 个目录 / " +
+                          AePaths.MaxScanSeconds.ToString("F0") + " 秒上限）…");
+
+        AeScanResult scan = AePaths.Scan(_cfg);
+
+        Report.Report.Rule();
+        Console.WriteLine("  安装（" + scan.Found.Count + " 处）");
+        int i = 1;
+        foreach (AeLocation loc in scan.Found)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.Write("   " + i++ + ". ");
+            Console.ResetColor();
+            Console.WriteLine("AfterFX.exe  " + loc.Exe);
+            Console.WriteLine("      安装目录   " + loc.InstallDir);
+            Console.WriteLine("      文件版本   " + (loc.Version ?? "读不到") + "   线索  " + loc.Source);
+        }
+        if (scan.Found.Count == 0)
+            Console.WriteLine("   没有找到 AfterFX.exe —— 可能是装在移动盘/U盘，或者目录层级比扫描深度更深。");
+
+        List<PrefsCandidate> candidates = AePaths.PrefsCandidates(_cfg, scan);
+        Console.WriteLine();
+        Console.WriteLine("  偏好目录候选（" + candidates.Count + " 个）");
+        i = 1;
+        foreach (PrefsCandidate c in candidates)
+        {
+            Console.ForegroundColor = ConsoleColor.Cyan;
+            Console.Write("   " + i++ + ". ");
+            Console.ResetColor();
+            Console.WriteLine(c.Dir);
+            Console.WriteLine("      主偏好文件 " + Path.GetFileName(c.MainFile));
+            Console.WriteLine("      版本目录   " + c.Version + "   来源 " + c.Source +
+                              "   " + (c.Writable ? "可写" : "不可写"));
+        }
+        if (candidates.Count == 0)
+            Console.WriteLine("   没有找到任何带主偏好文件的目录。");
+
+        Report.Report.Rule();
+        Console.WriteLine("  说明  扫了 " + scan.DirsVisited + " 个目录，用时 " + scan.Seconds.ToString("F1") + " 秒。");
+        Console.WriteLine("        只扫常见层级（*\\Adobe\\*\\Support Files、*\\After Effects *\\Support Files 等），");
+        Console.WriteLine("        未做全盘深度遍历，非常规目录可能漏掉。漏了就手动指定，例如：");
+        if (scan.Found.Count > 0)
+            Console.WriteLine("          memctl config --ae-root \"" + (scan.Found[0].InstallDir ?? scan.Found[0].SupportFiles) + "\"");
+        if (candidates.Count > 0)
+            Console.WriteLine("          memctl config --prefs-dir \"" + candidates[0].Dir + "\"");
+        if (scan.Truncated)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine("  [注意] 本次撞到扫描上限提前收工，结果可能不全。");
+            Console.ResetColor();
+        }
+        foreach (string skipped in scan.Skipped)
+            Console.WriteLine("  跳过  " + skipped);
+        Console.WriteLine();
+
+        Log.Write(_cfg.LogPath, $"detect found={scan.Found.Count} prefs={candidates.Count} dirs={scan.DirsVisited}");
+        return 0;
+    }
+
+    /// <summary>
+    /// 路径配置。只写配置文件，不改注册表、不改 AE 安装目录里的任何东西——
+    /// 特殊版本的存在本身就不该被工具"修正"，工具只负责知道它在哪。
+    /// </summary>
+    private static int CmdConfig(string[] args)
+    {
+        string aeRoot = ArgValue(args, "ae-root");
+        string prefsDir = ArgValue(args, "prefs-dir");
+        bool clear = false;
+        foreach (string a in args)
+            if (string.Equals(a.TrimStart('-'), "clear", StringComparison.OrdinalIgnoreCase)) clear = true;
+
+        bool touched = false;
+
+        if (aeRoot != null)
+        {
+            string p = aeRoot.Trim().TrimEnd('\\', '/');
+            if (!Directory.Exists(p))
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  安装根目录不存在或不可读：" + p);
+                Console.ResetColor();
+                Console.WriteLine("  没有写入配置。用 memctl detect 找到真实路径再来，或先确认盘符/权限。");
+                Console.WriteLine();
+                return 1;
+            }
+
+            List<string> roots = new List<string>(_cfg.AeRoots ?? Array.Empty<string>());
+            bool exists = false;
+            foreach (string r in roots)
+                if (string.Equals(r.Trim().TrimEnd('\\', '/'), p, StringComparison.OrdinalIgnoreCase)) exists = true;
+
+            if (exists)
+            {
+                Console.WriteLine("  这个安装根目录已经在列表里：" + p);
+            }
+            else
+            {
+                roots.Add(p);
+                _cfg.AeRoots = roots.ToArray();
+                _cfg.Save();
+                touched = true;
+                Console.WriteLine("  已追加安装根目录：" + p);
+            }
+        }
+
+        if (prefsDir != null)
+        {
+            string p = prefsDir.Trim().TrimEnd('\\', '/');
+
+            // 用户很可能直接给「…\After Effects\26.0」这种版本目录，自动退一层，省一次来回
+            if (Directory.Exists(p) && System.Version.TryParse(Path.GetFileName(p), out _))
+            {
+                string parent = Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                {
+                    Console.WriteLine("  你给的是版本目录，已自动改成它的父目录：" + parent);
+                    p = parent;
+                }
+            }
+
+            if (!Directory.Exists(p))
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  偏好目录不存在或不可读：" + p);
+                Console.ResetColor();
+                Console.WriteLine("  没有写入配置。用 memctl detect 列出候选，再挑一个填进来。");
+                Console.WriteLine();
+                return 1;
+            }
+
+            _cfg.PrefsDir = p;
+            _cfg.Save();
+            touched = true;
+            Console.WriteLine("  已设置偏好目录覆盖：" + p);
+        }
+
+        if (clear)
+        {
+            if (string.IsNullOrWhiteSpace(_cfg.PrefsDir))
+            {
+                Console.WriteLine("  当前没有偏好目录覆盖，无需清除。");
+            }
+            else
+            {
+                _cfg.PrefsDir = null;
+                _cfg.Save();
+                touched = true;
+                Console.WriteLine("  已清除偏好目录覆盖，回到默认探测。");
+            }
+        }
+
+        return PrintConfig(touched);
+    }
+
+    private static int PrintConfig(bool afterChange)
+    {
+        Console.WriteLine();
+        Report.Report.Head(afterChange ? "配置已更新 · 当前生效" : "当前配置");
+        Report.Report.Rule();
+        Console.WriteLine("  配置文件      " + _cfg.ConfigPath);
+
+        Console.WriteLine("  AE 安装根目录");
+        foreach (PathChoice c in _cfg.ResolveAeRoots())
+        {
+            Console.Write("    " + c.Path);
+            Console.ForegroundColor = c.Usable ? ConsoleColor.DarkGray : ConsoleColor.Yellow;
+            Console.WriteLine("   [" + c.Source + "]" + (c.Usable ? "" : "   " + c.Warning + "，已跳过"));
+            Console.ResetColor();
+        }
+
+        PathChoice root = _cfg.ResolvePrefsRoot();
+        Console.WriteLine("  偏好目录覆盖  " + (string.IsNullOrWhiteSpace(_cfg.PrefsDir) ? "未设置（走默认探测）" : _cfg.PrefsDir));
+        Console.WriteLine("  生效的偏好根  " + root.Path + "   [" + root.Source + "]");
+        if (!string.IsNullOrEmpty(root.Warning))
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine("  警告          " + root.Warning);
+            Console.ResetColor();
+        }
+
+        AEPrefs prefs = AEPrefs.Find(_cfg);
+        Console.WriteLine("  主偏好文件    " + (prefs?.FilePath ?? "未找到（AE 还没启动过，或偏好目录不对）"));
+
+        string sf = AePaths.KnownSupportFiles(_cfg);
+        Console.WriteLine("  Support Files " + (sf ?? "未找到（用 memctl detect，再 --ae-root 指定）"));
+
+        Report.Report.Rule();
+        Console.WriteLine("  改路径  memctl config --ae-root <安装根目录> | --prefs-dir <偏好根> | --clear");
+        Console.WriteLine("  找路径  memctl detect");
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static string ArgValue(string[] args, string name)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i].TrimStart('-');
+            if (string.Equals(a, name, StringComparison.OrdinalIgnoreCase))
+                return i + 1 < args.Length ? args[i + 1] : null;
+            if (a.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                return a[(name.Length + 1)..];
+        }
+        return null;
+    }
+
+    private static int CmdDiag()
+    {
+        string text = Diag.Build(_cfg);
+
+        Directory.CreateDirectory(_cfg.ToolDir);
+        string path = Path.Combine(_cfg.ToolDir, "diag-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
+        File.WriteAllText(path, text, new UTF8Encoding(true));
+
+        Console.WriteLine();
+        Report.Report.Head("诊断报告");
+        Report.Report.Rule();
+        Console.WriteLine("  已生成   " + path);
+        Console.WriteLine("  大小     " + new FileInfo(path).Length + " 字节");
+        Report.Report.Rule();
+        Console.WriteLine("  " + Diag.Preamble);
+        Console.WriteLine();
+
+        // 兜底自查：报告全是固定字段拼出来的，命中凭据字样基本只会是路径名，
+        // 但宁可多提示一句，也不能让"可以放心转发"变成一句空话
+        List<string> hits = text.Split('\n').Where(Diag.LooksSensitive).ToList();
+        if (hits.Count > 0)
+        {
+            Console.ForegroundColor = ConsoleColor.Yellow;
+            Console.WriteLine("  [注意] 有 " + hits.Count + " 行命中凭据类字样，转发前请先看一眼：");
+            foreach (string h in hits.Take(3)) Console.WriteLine("         " + h.Trim());
+            Console.ResetColor();
+            Console.WriteLine();
+        }
+
+        Log.Write(_cfg.LogPath, "diag " + path);
         return 0;
     }
 

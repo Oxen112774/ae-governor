@@ -18,6 +18,7 @@ memctl.log
 plan.json
 guard-state.json
 memctl-report.jsx
+diag-*.txt
 *.bak
 *.memctl.bak
 
