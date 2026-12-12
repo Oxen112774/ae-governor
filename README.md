@@ -41,18 +41,28 @@ memctl preflight                  :: 开渲之前跑一次，有阻断项返回�
 
 ---
 
-## 本机面板
+## 桌面面板
 
-`memctl ui` 起一个只监听 `127.0.0.1` 的小服务并自动打开浏览器，页面每秒刷新：
+托盘常驻后，**左键点一下通知区图标**（或右键菜单第一项「打开面板」）就打开原生面板窗口：
 
-- 物理内存与提交内存的实时占用（提交超 90% 转红）
+```bat
+memctl-tray --panel      :: 驻留托盘并立刻打开面板（可做快捷方式）
+```
+
+窗口内容按顺序是：内存 → 当前阶段 → After Effects → 崩溃与稳定性体检 → 内存预算 → 建议。
+
+- 物理内存与提交内存各一条细进度条（提交过 90% 转红，那意味着系统随时可能杀进程）
 - 当前处在五个阶段的哪一个，以及判定理由
 - AE 的版本、进程、常驻与私有内存、并发路数、磁盘缓存位置
-- `guard` 的全部体检项，致命项置顶
-- 预算计算器：改分辨率 / 位深 / 图层数即时重算，初值由 `memctl budget` 同一套逻辑下发
+- `guard` 的全部体检项，致命项置顶，可自动修复的项会标出来
+- 预算计算器：改分辨率 / 位深 / 图层数即时重算，公式就是 `Budget.Evaluate` 那一份，不另写一套
 - 按收益排序的建议
 
-没用 `HttpListener` 而是手写 `TcpListener`：前者绑定 URL 需要管理员权限，看个面板不该要求提权。端口从 17800 起，被占用就顺延。
+行为：每秒刷新一次，采样与体检都在后台线程（体检 30 秒一次，要扫媒体缓存目录）；
+关窗口只是收起来，托盘继续跑，再点一下就回来；同一时刻只有一个面板窗口。
+
+界面全部用 WinForms 原生控件自绘（圆角卡片、6px 圆角进度条、等级小标签），
+不起本地服务、不开浏览器，也不用任何前端依赖。
 
 ---
 
@@ -240,7 +250,13 @@ memctl intent smooth|render      切换意图
 memctl cache [--clean --yes]     查看 / 清理缓存
 memctl apply --temp|--pagefile|--priority|--autostart|--all
 memctl undo  --temp|--pagefile|--priority|--autostart|--all
-memctl selftest                  内置自检（44 项）
+memctl selftest                  内置自检（67 项）
+```
+
+托盘另有一个启动参数：
+
+```bat
+memctl-tray --panel              驻留托盘并直接打开桌面面板
 ```
 
 `apply` 与 `undo` 一一对应，所有系统级改动都可回退。
@@ -274,6 +290,7 @@ src/
     Preflight.cs              渲染前预检
     Guard.cs                  崩溃风险体检、自动修复、上次退出状态
     Budget.cs                 内存预算评估
+    UiModel.cs                面板数据拼装（纯数据，无网络、无控件）
     Governor.cs               调度主循环
     Log.cs                    日志
 
@@ -284,6 +301,7 @@ src/
 
   Memctl.Tray/                memctl-tray.exe
     TrayProgram.cs            通知区常驻，后台线程调度 + UI 线程刷新
+    PanelForm.cs              原生桌面面板（自绘卡片 / 进度条 / 等级标签）
 ```
 
 设计约束（改代码时请守住）：
