@@ -51,6 +51,26 @@ internal sealed class TrayContext : ApplicationContext
     private DateTime _lastAlert = DateTime.MinValue;
     private StatusForm _statusForm;
 
+    /// <summary>未响应计数与"同一次卡死只提示一次"的状态。</summary>
+    private readonly HungWatcher _hung = new();
+
+    /// <summary>缓存的 AE 主窗口句柄。进程换了或句柄失效才重新找。</summary>
+    private IntPtr _aeHwnd = IntPtr.Zero;
+    private int _aeHwndPid;
+
+    /// <summary>上一轮 AE 是否在运行，用来捕捉"从有到无"这个边沿。</summary>
+    private bool _aeWasRunning;
+
+    /// <summary>状态文件的上次写入依据：阶段变化或超过 15 秒才重写，避免每 2 秒一次磁盘写。</summary>
+    private int _healthPid;
+    private string _healthPhase;
+    private DateTime _healthAt = DateTime.MinValue;
+
+    /// <summary>待发气泡。采样线程只入队，UI 线程负责真正弹出来。</summary>
+    private volatile string _pendingTitle;
+    private volatile string _pendingText;
+    private volatile ToolTipIcon _pendingIcon;
+
     public TrayContext()
     {
         _cfg = Config.Load();
@@ -122,10 +142,11 @@ internal sealed class TrayContext : ApplicationContext
     {
         while (_running)
         {
+            Outcome o = null;
             try
             {
                 // 暂停时只巡检不动手，数字仍然是活的
-                Outcome o = _paused ? _gov.Peek() : _gov.Tick();
+                o = _paused ? _gov.Peek() : _gov.Tick();
                 lock (_gate)
                 {
                     _last = o;
@@ -139,8 +160,129 @@ internal sealed class TrayContext : ApplicationContext
                 Log.Write(_cfg.LogPath, "tray tick 异常：" + ex.Message);
             }
 
+            // 崩溃/未响应属于观测，不算"干预"，所以暂停时也照报
+            if (o != null) WatchHealth(o);
+
             for (int i = 0; i < 4 && _running; i++) Thread.Sleep(500);
         }
+    }
+
+    /// <summary>
+    /// 崩溃与未响应的观测。用同一轮采样结果判"从有到无"，不额外枚举进程。
+    /// 气泡只入队、由 UI 线程发：NotifyIcon 不是线程安全的，采样线程直接弹会偶发丢提示。
+    /// </summary>
+    private void WatchHealth(Outcome o)
+    {
+        AeSignals ae = o.Sample.Ae;
+        bool running = ae != null && ae.Exists;
+
+        if (running)
+        {
+            int pid = FirstAePid();
+            if (pid > 0)
+            {
+                // 每轮都写状态文件没有意义：阶段变化或过了 15 秒才刷新一次，
+                // 这样"最后观察时间"的精度够用，也不会把磁盘写成筛子。
+                string phase = o.Phase.ToString();
+                if (pid != _healthPid ||
+                    !string.Equals(phase, _healthPhase, StringComparison.Ordinal) ||
+                    (DateTime.UtcNow - _healthAt).TotalSeconds >= 15)
+                {
+                    Guard.RecordRunning(_cfg, pid, phase, ae.PrivateMB, ae.WorkingSetMB);
+                    _healthPid = pid;
+                    _healthPhase = phase;
+                    _healthAt = DateTime.UtcNow;
+                }
+
+                if (_aeHwnd == IntPtr.Zero || _aeHwndPid != pid)
+                {
+                    _aeHwnd = Native.FindMainWindow(pid);
+                    _aeHwndPid = pid;
+                }
+
+                if (_hung.Feed(Native.IsWindowHung(_aeHwnd)))
+                {
+                    QueueBalloon("AE 未响应",
+                        $"主窗口已连续 {HungWatcher.DefaultThreshold} 次采样（约 {HungWatcher.DefaultThreshold * 2} 秒）没有响应。" +
+                        "先别急着手动结束进程——崩溃日志往往就差最后几行。",
+                        ToolTipIcon.Warning);
+                }
+            }
+            _aeWasRunning = true;
+            return;
+        }
+
+        if (!_aeWasRunning) return;
+
+        _aeWasRunning = false;
+        _aeHwnd = IntPtr.Zero;
+        _aeHwndPid = 0;
+        _hung.Feed(false);
+
+        GuardState st = Guard.ReadState(_cfg);
+        ExitVerdict verdict = Guard.ClassifyExit(st, false, PrefsWriteUtc());
+        if (verdict == ExitVerdict.Suspect && st != null)
+        {
+            QueueBalloon("AE 异常退出",
+                $"崩溃前的状态已记录：阶段 {st.Phase ?? "未知"} · 私有 {st.PrivateMB:F0} MB · 最后观察 {st.LastSeenUtc.ToLocalTime():HH:mm:ss}。",
+                ToolTipIcon.Error);
+        }
+        else if (verdict == ExitVerdict.Clean)
+        {
+            Log.Write(_cfg.LogPath, "tray AE 正常退出（偏好文件在其后被回写过）");
+        }
+    }
+
+    private void QueueBalloon(string title, string text, ToolTipIcon icon)
+    {
+        _pendingTitle = title;
+        _pendingText = text;
+        _pendingIcon = icon;
+        Log.Write(_cfg.LogPath, "tray 气泡：" + title);
+    }
+
+    /// <summary>在 UI 线程把待发气泡弹出去。没有待发内容时什么也不做。</summary>
+    private void FlushBalloon()
+    {
+        string title = _pendingTitle;
+        if (title == null) return;
+
+        string text = _pendingText;
+        ToolTipIcon icon = _pendingIcon;
+        _pendingTitle = null;
+        _pendingText = null;
+
+        _icon.ShowBalloonTip(8000, title, text, icon);
+    }
+
+    private static int FirstAePid()
+    {
+        Process[] ps = Array.Empty<Process>();
+        try
+        {
+            ps = Process.GetProcessesByName("AfterFX");
+            return ps.Length > 0 ? ps[0].Id : 0;
+        }
+        catch { return 0; }
+        finally
+        {
+            foreach (Process p in ps) p.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 主偏好文件的最后写入时间。AE 正常退出会把整份偏好回写，
+    /// 这是外部唯一能拿到的收尾痕迹；拿不到就宁可判成"疑似异常退出"。
+    /// </summary>
+    private DateTime? PrefsWriteUtc()
+    {
+        try
+        {
+            AEPrefs prefs = AEPrefs.Find(_cfg);
+            if (prefs == null) return null;
+            return File.GetLastWriteTimeUtc(prefs.FilePath);
+        }
+        catch { return null; }
     }
 
     private void LogActions(Outcome o)
@@ -155,6 +297,8 @@ internal sealed class TrayContext : ApplicationContext
 
     private void Refresh()
     {
+        FlushBalloon();
+
         Outcome o;
         string err;
         lock (_gate) { o = _last; err = _error; }

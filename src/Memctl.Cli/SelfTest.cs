@@ -127,6 +127,48 @@ public static class SelfTest
         Check("保护名单不含剪辑软件", !cfg.IsProtected("AfterFX", null));
 
         Console.WriteLine();
+        Console.WriteLine("崩溃防护");
+        Check("26.0 / 26.2 判为受压缩磁盘缓存影响",
+            Guard.IsCompressedCacheRisk("26.0") && Guard.IsCompressedCacheRisk("26.2"));
+        Check("25.6 不受压缩磁盘缓存影响", !Guard.IsCompressedCacheRisk("25.6"));
+
+        string fatalVerdict = Guard.Verdict(new[] { GuardLevel.Ok, GuardLevel.Fatal });
+        string warnVerdict = Guard.Verdict(new[] { GuardLevel.Warn, GuardLevel.Info });
+        Check("等级聚合结论跟着最高等级走",
+            fatalVerdict.Contains("崩溃") && warnVerdict.Contains("值得处理") &&
+            Guard.Verdict(new[] { GuardLevel.Ok }) == "没有发现已知的崩溃风险。",
+            fatalVerdict);
+
+        Check("缓存阈值边界：刚好等于阈值不算超",
+            !Guard.IsCacheOver(Guard.CacheWarnBytes) && Guard.IsCacheOver(Guard.CacheWarnBytes + 1));
+
+        Check("崩溃特征行识别",
+            Guard.LooksLikeCrashLine("CRASH: GPF at 0x1234") &&
+            Guard.LooksLikeCrashLine("\tat AEGP_PluginEntry+0x20") &&
+            Guard.LooksLikeCrashLine("Unhandled exception in render") &&
+            !Guard.LooksLikeCrashLine("Plugin Loading ok") &&
+            !Guard.LooksLikeCrashLine(""));
+
+        GuardState st = new GuardState
+        {
+            Pid = 4242,
+            Phase = "Rendering",
+            PrivateMB = 8123.5,
+            WorkingSetMB = 2048.25,
+            LastSeenUtc = new DateTime(2026, 12, 12, 9, 30, 0, DateTimeKind.Utc),
+            Graceful = false
+        };
+        GuardState back = Guard.ParseState(Guard.SerializeState(st));
+        Check("上次退出状态序列化往返",
+            back != null && back.Pid == 4242 && back.Phase == "Rendering" &&
+            Math.Abs(back.PrivateMB - 8123.5) < 0.001 &&
+            Math.Abs((back.LastSeenUtc - st.LastSeenUtc).TotalSeconds) < 1,
+            back == null ? "反序列化失败" : "PID " + back.Pid);
+
+        Check("自动保存间隔风险判定",
+            Guard.IsAutoSaveRisky(0) && Guard.IsAutoSaveRisky(30) && !Guard.IsAutoSaveRisky(10));
+
+        Console.WriteLine();
         Console.WriteLine($"通过 {_pass}，失败 {_fail}");
         Console.WriteLine();
         return _fail == 0 ? 0 : 1;

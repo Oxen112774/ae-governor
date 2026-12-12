@@ -51,6 +51,8 @@ internal static class Program
                     return CmdAe(flags);
                 case "preflight":
                     return CmdPreflight();
+                case "guard":
+                    return CmdGuard(flags.Contains("fix"));
                 case "budget":
                     return CmdBudget(flags);
                 case "plan":
@@ -93,6 +95,7 @@ internal static class Program
         Console.WriteLine("  memctl daemon                 无界面常驻（供开机自启调用）");
         Console.WriteLine("  memctl trim [--with-editor]   立刻回收一轮");
         Console.WriteLine("  memctl preflight              渲染前预检，有阻断项返回非零");
+        Console.WriteLine("  memctl guard [--fix]          AE 崩溃风险体检；--fix 只修可安全回退的项");
         Console.WriteLine("  memctl budget [--w= --h= --depth= --fps= --layers=]");
         Console.WriteLine("                                按当前内存评估这套工程规格能不能跑");
         Console.WriteLine("  memctl plan                   预渲染清单（需先 --emit 并在 AE 里跑过）");
@@ -251,6 +254,80 @@ internal static class Program
         Log.Write(_cfg.LogPath, $"preflight blocking={blocking} items={list.Count}");
         return blocking ? 1 : 0;
     }
+
+    /// <summary>
+    /// 崩溃风险体检。等级与建议都由 Guard 给出，这一层只负责排版——
+    /// 判断放在 Core 里，CLI 与托盘才不会各说一套。
+    /// </summary>
+    private static int CmdGuard(bool fix)
+    {
+        GuardReport rep = Guard.Run(_cfg);
+
+        Console.WriteLine();
+        Report.Report.Head("AE 崩溃风险体检");
+        Report.Report.Rule();
+        Console.WriteLine(rep.AeVersion == null
+            ? "  AE 版本   未找到偏好目录"
+            : $"  AE {rep.AeVersion}   {(rep.AeRunning ? "正在运行" : "未运行")}");
+        Console.WriteLine("  偏好       " + (rep.PrefsPath ?? "未找到"));
+        Report.Report.Rule();
+
+        foreach (GuardItem it in rep.Items)
+        {
+            Console.Write("  [");
+            Console.ForegroundColor = GuardColor(it.Level);
+            Console.Write(it.LevelText);
+            Console.ResetColor();
+            Console.WriteLine("] " + it.Title);
+
+            Console.WriteLine(Wrap("   实测  " + it.Actual, 66, "         "));
+            if (!string.IsNullOrEmpty(it.Advice))
+                Console.WriteLine(Wrap("   建议  " + it.Advice, 66, "         "));
+            if (it.FixId != null)
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine("   修复  可自动修复（memctl guard --fix）");
+                Console.ResetColor();
+            }
+            Console.WriteLine();
+        }
+
+        Report.Report.Rule();
+        Console.WriteLine("  结论：" + rep.Conclusion);
+
+        if (!fix)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  --fix 只处理上面标了「可自动修复」的项：AE 必须已退出，改前一律备份。");
+            Console.WriteLine();
+            Log.Write(_cfg.LogPath, $"guard fatal={rep.Count(GuardLevel.Fatal)} warn={rep.Count(GuardLevel.Warn)}");
+            return rep.Count(GuardLevel.Fatal) > 0 ? 1 : 0;
+        }
+
+        Report.Report.Rule();
+        Console.WriteLine("  自动修复");
+        foreach (GuardFix f in Guard.Fix(_cfg, rep))
+        {
+            Console.ForegroundColor = f.Ok ? ConsoleColor.Green : ConsoleColor.Yellow;
+            Console.Write(f.Ok ? "  [完成] " : "  [跳过] ");
+            Console.ResetColor();
+            Console.WriteLine(f.Title + "   " + f.Message);
+            if (!string.IsNullOrEmpty(f.Backup))
+                Console.WriteLine("         备份  " + f.Backup);
+        }
+        Console.WriteLine();
+
+        Log.Write(_cfg.LogPath, $"guard fix fatal={rep.Count(GuardLevel.Fatal)} warn={rep.Count(GuardLevel.Warn)}");
+        return rep.Count(GuardLevel.Fatal) > 0 ? 1 : 0;
+    }
+
+    private static ConsoleColor GuardColor(GuardLevel level) => level switch
+    {
+        GuardLevel.Fatal => ConsoleColor.Red,
+        GuardLevel.Warn => ConsoleColor.Yellow,
+        GuardLevel.Info => ConsoleColor.Cyan,
+        _ => ConsoleColor.Green
+    };
 
     private static int CmdBudget(HashSet<string> flags)
     {

@@ -129,6 +129,20 @@ public static class Native
     public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam,
         string lParam, uint flags, uint timeout, out IntPtr result);
 
+    [DllImport("user32.dll")]
+    private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLengthW(IntPtr hWnd);
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr token);
 
@@ -158,6 +172,45 @@ public static class Native
             return pid;
         }
         catch { return 0; }
+    }
+
+    /// <summary>
+    /// 该窗口是否"未响应"（就是任务管理器里那个 not responding）。
+    /// 句柄无效一律当作没卡死，避免拿 0 句柄去问系统得出假阳性。
+    /// </summary>
+    public static bool IsWindowHung(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) return false;
+        try { return IsHungAppWindow(hWnd); }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 找某进程的主窗口：第一个可见且带标题的顶层窗口。
+    /// 不用 Process.MainWindowHandle，是因为它缓存在 Process 对象里，
+    /// 进程刚启动或主窗口刚重建时会一直返回 0，托盘每 2 秒采样一次就永远拿不到句柄。
+    /// </summary>
+    public static IntPtr FindMainWindow(int pid)
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindowsProc cb = (h, _) =>
+        {
+            try
+            {
+                GetWindowThreadProcessId(h, out int owner);
+                if (owner != pid) return true;
+                if (!IsWindowVisible(h)) return true;
+                if (GetWindowTextLengthW(h) <= 0) return true;
+            }
+            catch { return true; }
+            found = h;
+            return false;
+        };
+
+        try { EnumWindows(cb, IntPtr.Zero); }
+        catch { }
+        GC.KeepAlive(cb);
+        return found;
     }
 
     /// <summary>回收指定进程的工作集，把它的物理页交还给可用列表/待机列表。</summary>

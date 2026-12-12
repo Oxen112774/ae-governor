@@ -87,6 +87,12 @@ public sealed class Config
     [JsonIgnore] public string ConfigPath => Path.Combine(ToolDir, "memctl.json");
     [JsonIgnore] public string LogPath => Path.Combine(ToolDir, "memctl.log");
 
+    /// <summary>
+    /// 上次观测到的 AE 进程状态。放在工具目录而不是日志目录：日志会被截断，
+    /// 而这份状态是"上次是否异常退出"的唯一依据，不能跟着日志一起被删。
+    /// </summary>
+    [JsonIgnore] public string GuardStatePath => Path.Combine(ToolDir, "guard-state.json");
+
     private static readonly JsonSerializerOptions Opts = new JsonSerializerOptions
     {
         WriteIndented = true,

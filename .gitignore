@@ -16,6 +16,7 @@ dist-*/
 memctl.json
 memctl.log
 plan.json
+guard-state.json
 memctl-report.jsx
 *.bak
 *.memctl.bak
