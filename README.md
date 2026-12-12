@@ -282,6 +282,7 @@ src/
   Memctl.Core/                库：无控制台依赖，可被 CLI / 托盘 / 未来的 GUI 复用
     Config.cs                 配置模型（对外只暴露意图）
     Native.cs                 Win32 调用
+    AePaths.cs                安装与偏好路径探测（注册表 + 运行进程 + 配置根目录）
     AEPrefs.cs                AE 偏好读写（多语言文件名 + 备份 + 编码保持）
     Probes.cs                 采样：内存、进程、AE 信号（含主编辑器识别）
     Phase.cs                  阶段状态机（纯函数）
@@ -289,7 +290,9 @@ src/
     Action.cs                 执行器与动作记录
     Preflight.cs              渲染前预检
     Guard.cs                  崩溃风险体检、自动修复、上次退出状态
+    Plan.cs                   预渲染清单（JSX 生成 + aep 特征扫描）
     Budget.cs                 内存预算评估
+    Diag.cs                   诊断报告导出（纯文本，可转发）
     UiModel.cs                面板数据拼装（纯数据，无网络、无控件）
     Governor.cs               调度主循环
     Log.cs                    日志
@@ -302,6 +305,7 @@ src/
   Memctl.Tray/                memctl-tray.exe
     TrayProgram.cs            通知区常驻，后台线程调度 + UI 线程刷新
     PanelForm.cs              原生桌面面板（自绘卡片 / 进度条 / 等级标签）
+    app.manifest              PerMonitorV2 DPI 声明，避免高分屏中文折行
 ```
 
 设计约束（改代码时请守住）：
