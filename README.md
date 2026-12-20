@@ -216,6 +216,12 @@ memctl guard --fix    :: 只改能安全回退的两项，改前备份
 | 上次退出 | 状态文件记录的最后 PID / 阶段 / 私有提交，加上主偏好是否在其后被回写 | AE 正常退出会把整份偏好回写，这是从进程外部唯一可靠的收尾痕迹 | 参考 / 警告 | 不能 |
 | 自动保存 | `[Auto Save]` 的开关键与间隔 | 间隔 > 20 分钟时，一次崩溃丢掉的工作量已经难以接受 | 警告 | 能 |
 | GPU 硬件加速 | `Hardware Accelerated Viewers v2` 各档位 + 渲染器 GUID | 只作参考输出 | 参考 | 不提供：关掉会明显变慢，稳定与速度怎么换由用户权衡 |
+| 页文件 | 注册表 `PagingFiles` / `TempPageFile`：自动管理 / 关闭 / 临时页文件 / 上限小于物理内存 25% 或小于 4 GB / 所在盘剩余空间不足以让它再长 / 落在机械盘 | 提交上限直接决定 OOM 何时发生；`ae-governor-plan.md` 要求的环境预检 | 警告 / 参考 | 不提供（`memctl apply --pagefile` 是单独命令） |
+| 磁盘缓存空间 | 偏好里的缓存目录所在盘剩余空间 < `MinDiskFreeGB`，或剩余 < 缓存上限 + 地板 | 缓存盘写满会让 AE 渲染中断 | 警告 | 不能 |
+| AE 版本 | 偏好目录 / `AfterFX.exe` 文件版本；找不到时报「未找到 AE，跳过」 | 后续各项（字体阻断、插件）都以版本为前提 | 参考 | 不能 |
+| AE 版本 · 字体阻断 | 25.x 上检测 `Get-ProcessMitigation -Name AfterFX.exe` 的字体阻断开关 | 25.x 的字体阻断已知会让 AE 启动即崩或闪退，需要按官方步骤关闭 | 警告 | 不能（只给命令） |
+| 插件冲突 | 内置规则表（默认只有 `Element.aex` 一条，带 Adobe 官方出处）+ `Plug-ins` 目录下同名插件重复出现 | 重复安装 / 已知冲突插件是启动崩溃的常见来源；规则表可在 `memctl.json` 的 `PluginRules` 里增删 | 警告 / 参考 | 不能 |
+| 显卡环境 | DXGI 枚举到的适配器与容量；Intel 核显 + NVIDIA 独显组合 | Adobe 官方已知问题：这种双显卡组合下合成面板可能不渲染 | 参考 | 不能 |
 
 「压缩磁盘缓存导致崩溃」与「旧版 Intel OpenCL 导致启动崩溃」两条来自 Adobe 官方已知问题页：
 <https://helpx.adobe.com/after-effects/kb/known-issues-after-effects.html>。
@@ -230,7 +236,65 @@ memctl guard --fix    :: 只改能安全回退的两项，改前备份
 托盘（`memctl-tray`）另外常驻做两件事：
 
 - **未响应**：用 `user32!IsHungAppWindow` 判断 AE 主窗口，连续 3 次采样（约 6 秒）都无响应才提示——单次卡顿多半只是一次重绘；同一次卡死只提示一次，恢复响应后可以再次触发。
-- **异常退出**：AE 进程从有到无、且主偏好没有在其后被回写过时弹「AE 异常退出，崩溃前的状态已记录」，附带崩溃前记录的阶段与私有提交。
+- **异常退出**：AE 进程从有到无、且主偏好没有在其后被回写过时弹「AE 异常退出，崩溃前的状态已记录」，附带崩溃前记录的阶段与私有提交，同时异步打一份取证包（见「黑匣子」一节）。**只提示与取证，绝不结束或挂起 AE 进程。**
+- **启动环境预检**：托盘启动后后台跑一次 `Guard.Run`，有警告 / 致命项时弹一次气泡并写进 `memctl.log`，不阻塞界面。
+
+---
+
+## 显存 / 提交双阈值监控
+
+不只盯物理内存，而是四条轴各自算压力（`Protect.Read`）：
+
+| 轴 | 警告线 | 危险线 | 说明 |
+|---|---|---|---|
+| 提交内存 | 82% | 90% | 提交上限 = 物理内存 + 页文件，决定 OOM 何时发生 |
+| 物理内存 | 已用 90% | 可用 < 1 GB | 与预检的阻断线同源 |
+| 显存 | 85% | 95% | **只算专用显存 ≥ 1 GB 的独立显卡**，核显 / 虚拟显卡不参与判定 |
+| 缓存盘 | 剩余 < `MinDiskFreeGB`，或剩余 < 缓存上限 + 地板 | 剩余 < 2 GB | 对照 AE 偏好里的磁盘缓存目录与上限 |
+
+数据来源与降级：
+
+- **容量只来自 DXGI**（`CreateDXGIFactory1` + `IDXGIAdapter1::GetDesc1`）。WMI 的 `AdapterRAM` 是 uint32 封顶，8 GB 卡只会报 4 GB，实测不可用。
+- **用量来自 PDH 英文计数器**：`\GPU Adapter Memory(*)\Dedicated Usage`、`\Shared Usage`、`\GPU Process Memory(*)\Dedicated Usage`、`\Paging File(*)\% Usage`。适配器用量按 LUID 前缀（`luid_0xHIGH_0xLOW`）对齐到 DXGI 适配器，同一块卡的多个 `phys_N` 实例相加；进程实例名 `pid_<n>_luid_...` 用于汇总 AfterFX 的专用显存。
+- 任意一层失败只降级、不抛异常，`Source` 如实写明「DXGI + 性能计数器 / 仅性能计数器 / 仅 DXGI / 不可用：<原因>」；读不到的轴在界面显示「无法判定（原因）」，**不会用 0 假装读到**。
+- 32 位进程跳过 DXGI（结构体对齐与原生不一致），只用性能计数器。
+- `status`、`watch`、桌面面板、托盘提示都展示显存条与「AE 显存」一行；`status` 另有「双阈值」段列出四轴读数。
+
+---
+
+## 环境预检
+
+页文件、缓存盘、AE 版本、字体阻断、插件冲突、显卡环境这六项检查在 `EnvCheck.Run` 里只实现一次，四处生效：`memctl guard`、桌面面板体检、`memctl diag`、CI 冒烟。全部只读；找不到 AE 时如实输出「未找到 AE，跳过」，不报错、不卡住。预检项在 `Guard.Run` 里以**警告 / 参考**为主，不阻断渲染（渲染前预检的阻断项仍只看内存、提交、磁盘、AE 进程与偏好状态）。
+
+---
+
+## 黑匣子与异常退出取证
+
+```bat
+memctl blackbox                 :: 查看最近记录与取证包列表
+memctl blackbox --tail=50       :: 看最后 50 条
+memctl blackbox --pack          :: 立即按当前状态打一份取证包
+memctl blackbox --open          :: 打开取证包目录
+```
+
+- **滚动状态行**：`watch` / `daemon` / 托盘运行时每 `IntervalSeconds`（默认 5 秒）写一行固定字段的 `S` 记录到 `<工具目录>\blackbox.log`：
+  `S <UTC> phase= pid= procs= cpu= priv= ws= avail= phys= commit=used/limit pf= vram=used/total gpuAe= hung= lvl=`，拿不到的字段写 `-`。另有 `# session start` 与 `E` 事件行（阶段变化、取证包生成等）。
+- **轮转**：单段上限 `MaxSegmentMB`（默认 1 MB，约 8000 行 ≈ 11 小时），超过后当前段改名为 `blackbox.prev.log`，始终只保留当前段 + 上一段。
+- **取证包**：AE 异常退出（或 `blackbox --pack`）时异步生成 `<工具目录>\incidents\incident-YYYYMMDD-HHMMSS.zip`，内含 `manifest.txt`（触发原因、判定依据、条目说明）、`blackbox-tail.log`（最后 `TailEntries` 条，默认 60 条 ≈ 5 分钟，跨段取）、`environment.txt`（诊断报告快照）、`guard-state.json`、`memctl-log-tail.txt`，以及 `ae-log-tail.txt`（最后 64 KB，仅当 AE 日志存在且 `IncludeAeLog` 开启）。保留最近 `MaxIncidents` 个（默认 20）。
+- **注意**：除 `ae-log-tail.txt` 外取证包只含路径与数值；`ae-log-tail.txt` 含 AE 日志内容，转发前请自行检查。`memctl blackbox --pack` 与异常退出时都会在 `memctl.log` 记一行。
+- 黑匣子写入失败只写日志、不影响采样；`BlackBox.Enabled=false` 时完全不产生文件。
+
+---
+
+## 保护 / 建议模式
+
+接近阈值时先给建议，而不是等 OOM 直接死（`Protect.Evaluate`）：
+
+- 建议带**当次采样的真实数字**，例如「提交内存 91%（余 0.00 GB），AE 私有 9.8 GB，系统随时可能终止进程」，步骤按收益排序：先保存工程 → 并发渲染固定到 N 路（给出 `memctl ae --mfr=N`，需 AE 退出后执行）→ 清理所有内存 → 降低预览分辨率 → 关闭其它占内存的程序（列出实际进程名与占用）。
+- 显存压力会提示把并发降到 N 路、预览降到 1/2 或 1/4、关闭其它占显存的程序（列出前 3 名）；缓存盘压力会提示调低磁盘缓存上限并用 `memctl cache` 查看。
+- **AE 没在跑时没有保护对象**：除「提交内存 · 危险」作为整机风险仍提示外，其余轴不出建议。
+- **边沿触发 + 冷却 + 回差**（`ProtectTracker`）：首次越线立即产出；同级每 `RepeatMinutes`（默认 10 分钟）最多重复一次；回落到「警告线 − `HysteresisPct`（默认 5）」以下才复位，避免在阈值附近反复弹气泡。
+- 建议只出现在 `status`、`watch`、托盘气泡 / tooltip 与桌面面板里，**不写偏好、不下发任何动作、不结束进程**。
 
 ---
 
@@ -242,7 +306,8 @@ memctl watch [--verbose]         常驻盯守（有界面）
 memctl daemon                    常驻盯守（无界面，供自启）
 memctl trim [--with-editor]      立刻回收一轮
 memctl preflight                 渲染前预检，阻断时退出码 1
-memctl guard [--fix]             AE 崩溃风险体检；--fix 只修可安全回退的项
+memctl guard [--fix]             AE 崩溃风险体检 + 环境预检；--fix 只修可安全回退的项
+memctl blackbox [--tail=N] [--pack] [--open]  黑匣子日志与异常退出取证包
 memctl budget [--w= --h= --depth= --fps= --layers=]
 memctl plan [--emit | --scan=工程.aep]  预渲染清单
 memctl ae [--mfr=N] [--reserve=N]  AE 体检与限流
@@ -250,7 +315,7 @@ memctl intent smooth|render      切换意图
 memctl cache [--clean --yes]     查看 / 清理缓存
 memctl apply --temp|--pagefile|--priority|--autostart|--all
 memctl undo  --temp|--pagefile|--priority|--autostart|--all
-memctl selftest                  内置自检（67 项）
+memctl selftest                  内置自检（112 项）
 ```
 
 托盘另有一个启动参数：
@@ -285,6 +350,12 @@ src/
     AePaths.cs                安装与偏好路径探测（注册表 + 运行进程 + 配置根目录）
     AEPrefs.cs                AE 偏好读写（多语言文件名 + 备份 + 编码保持）
     Probes.cs                 采样：内存、进程、AE 信号（含主编辑器识别）
+    Dxgi.cs                   显卡容量枚举（DXGI）
+    Gpu.cs                    显存 / 页文件探针（PDH 用量 + LUID 对齐，单例）
+    Protect.cs                保护 / 建议模式：四轴读数、建议生成、边沿触发跟踪
+    EnvCheck.cs               环境预检：页文件、缓存盘、AE 版本、字体阻断、插件、显卡
+    BlackBox.cs               黑匣子滚动日志与取证包打包
+    AeHealth.cs               AE 未响应 / 异常退出判定（托盘与 watch 共用）
     Phase.cs                  阶段状态机（纯函数）
     Policy.cs                 阶段 × 意图 策略表
     Action.cs                 执行器与动作记录
@@ -301,6 +372,7 @@ src/
     Program.cs                CLI 与系统级操作
     Report.cs                 终端界面
     SelfTest.cs               内置自检
+    SelfTest_*.cs             分项自检：显存 / 环境预检 / 黑匣子 / 保护模式
 
   Memctl.Tray/                memctl-tray.exe
     TrayProgram.cs            通知区常驻，后台线程调度 + UI 线程刷新
@@ -344,6 +416,17 @@ dotnet publish src\Memctl.Tray\Memctl.Tray.csproj -c Release -o dist
 | `MinDiskFreeGB` | `5.0` | 预检的磁盘警戒线 |
 | `MaxConcurrentFrames` | `6` | 限流目标路数 |
 | `ReserveFloorGB` | `4.0` | 预算评估给系统留的地板 |
+| `ProtectCfg.CommitWarnPct` / `CommitCriticalPct` | `82` / `90` | 提交内存双阈值 |
+| `ProtectCfg.VramWarnPct` / `VramCriticalPct` | `85` / `95` | 显存双阈值（仅独立显卡） |
+| `ProtectCfg.PhysWarnPct` / `PhysCriticalAvailGB` | `90` / `1.0` | 物理内存双阈值 |
+| `ProtectCfg.MinVramGB` | `1` | 低于此专用显存的适配器不参与压力判定 |
+| `ProtectCfg.HysteresisPct` / `RepeatMinutes` | `5` / `10` | 回差与同级重复提醒间隔 |
+| `BlackBox.Enabled` | `true` | 是否写黑匣子 |
+| `BlackBox.IntervalSeconds` | `5` | 状态行间隔（作者要求 5~10 秒） |
+| `BlackBox.MaxSegmentMB` | `1` | 单段上限，超出轮转到 `blackbox.prev.log` |
+| `BlackBox.TailEntries` / `MaxIncidents` | `60` / `20` | 取证包带多少条记录 / 保留多少个包 |
+| `BlackBox.IncludeAeLog` | `true` | 取证包是否附带 AE 日志尾部（含日志内容） |
+| `PluginRules` | 仅 `Element.aex` 一条 | 插件冲突规则表，每条含 `File` / `Note` / `Source`；可在 `memctl.json` 里增删 |
 
 ---
 
@@ -359,6 +442,11 @@ dotnet publish src\Memctl.Tray\Memctl.Tray.csproj -c Release -o dist
 - 偏好键名随版本与语言变化：压缩磁盘缓存、自动保存在 26.0 中文版里都落在 `-indep-general.txt`，不在主偏好。工具按关键字搜全部偏好文件；仍然找不到时会如实报告「未找到该配置项」，而不是猜一个键名去改。
 - 「上次异常退出」靠主偏好回写时间推断：如果 AE 退出时没有回写偏好（例如启动后没改过任何设置就退出），可能被误判成异常退出。
 - 托盘程序的界面刷新是 1 秒一次；采样在后台线程，界面卡顿不会影响决策。
+- 显存容量只能来自 DXGI：在没有 DXGI 适配器的环境（远程桌面 / 虚拟机 / 纯软件渲染）里会退化为「仅性能计数器」，此时只能拿到用量、读不到容量，显存轴显示「无法判定（原因）」，不参与阈值判定。WMI `AdapterRAM` 是 uint32 封顶，不用它。
+- 显存阈值默认 85% / 95% 是经验值，不是 Adobe 或 NVIDIA 的官方数字；不同工程与驱动的行为可能不同，以 `memctl.json` 里可调为准。
+- 黑匣子只记录本工具能观测到的数值（阶段、进程、内存、提交、页文件、显存、未响应判定），拿不到的字段写 `-`；它不能替代 AE 自己的日志，因此取证包默认附带 AE 日志尾部——该文件含 AE 日志内容，转发前请自行检查。
+- 异常退出的判定与「上次退出」共用同一依据（主偏好回写时间），AE 正常退出但没回写偏好时可能被误判为异常并多打一个取证包。
+- 环境预检的页文件 / 插件 / 显卡规则只覆盖已知来源（Adobe 官方已知问题页）；规则表之外的插件冲突不会报。
 
 ---
 
@@ -368,7 +456,7 @@ dotnet publish src\Memctl.Tray\Memctl.Tray.csproj -c Release -o dist
 memctl selftest
 ```
 
-不依赖 xunit / NUnit，clone 下来直接能验证阶段判定与策略表不变量。
+不依赖 xunit / NUnit，clone 下来直接能验证阶段判定与策略表不变量，以及显存 LUID 映射与主适配器选择、环境预检各项边界、黑匣子行往返 / 跨段 / 轮转、保护模式阈值与边沿触发，共 112 项。
 
 ---
 

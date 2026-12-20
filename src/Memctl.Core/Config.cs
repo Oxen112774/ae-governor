@@ -4,6 +4,74 @@ using memctl.Core;
 
 namespace memctl;
 
+/// <summary>
+/// 保护/建议模式的阈值。默认值全部取自项目里已经存在的硬编码，
+/// 只是把它们收拢到一处，让"什么时候算警告、什么时候算危险"只有一个出处。
+/// </summary>
+public sealed class ProtectThresholds
+{
+    /// <summary>与 Report.BuildFindings 原有的"已进入需要干预的区间"一致。</summary>
+    public double CommitWarnPct { get; set; } = 82;
+
+    /// <summary>与 UiMem.CommitHot 原有的一致：过了它系统随时可能杀进程。</summary>
+    public double CommitCriticalPct { get; set; } = 90;
+
+    /// <summary>💬 经验值：专用显存用到 85% 时再开一路并发渲染就容易报显存不足。</summary>
+    public double VramWarnPct { get; set; } = 85;
+
+    /// <summary>💬 经验值：95% 时多数工程已经跑不稳。</summary>
+    public double VramCriticalPct { get; set; } = 95;
+
+    /// <summary>与 UiMem.PhysHot 原有的一致。</summary>
+    public double PhysWarnPct { get; set; } = 90;
+
+    /// <summary>与 Preflight 第 3 项的阻断线一致（GB）。</summary>
+    public double PhysCriticalAvailGB { get; set; } = 1.0;
+
+    /// <summary>回到"警告线 − 5 个百分点"以下才复位，防止在阈值附近反复弹提示。</summary>
+    public double HysteresisPct { get; set; } = 5;
+
+    /// <summary>同一级别持续存在时的重复提醒间隔（分钟）。</summary>
+    public double RepeatMinutes { get; set; } = 10;
+
+    /// <summary>专用显存低于此值的适配器（核显 / 虚拟显卡）不算压力。</summary>
+    public double MinVramGB { get; set; } = 1;
+}
+
+/// <summary>黑匣子与取证包设置。</summary>
+public sealed class BlackBoxSettings
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>作者要求 5~10 秒一条；默认取 5 秒。</summary>
+    public int IntervalSeconds { get; set; } = 5;
+
+    /// <summary>单段上限（MB，可带小数便于自检用 1 KB 触发轮转）。1 MB 约 8000 行 ≈ 11 小时，始终只保留当前段与上一段。</summary>
+    public double MaxSegmentMB { get; set; } = 1;
+
+    /// <summary>取证包带多少条黑匣子记录，默认 60 条 ≈ 5 分钟。</summary>
+    public int TailEntries { get; set; } = 60;
+
+    /// <summary>取证包最多保留多少个，超出删最旧。</summary>
+    public int MaxIncidents { get; set; } = 20;
+
+    /// <summary>取证包是否带 AE 日志尾部。注意该文件含 AE 日志内容，转发前需要自行检查。</summary>
+    public bool IncludeAeLog { get; set; } = true;
+}
+
+/// <summary>一条插件冲突规则。每条都必须有出处。</summary>
+public sealed class PluginRule
+{
+    /// <summary>插件文件名，不分大小写，例如 "Element.aex"。</summary>
+    public string File { get; set; }
+
+    /// <summary>一句话说明。</summary>
+    public string Note { get; set; }
+
+    /// <summary>出处链接。</summary>
+    public string Source { get; set; }
+}
+
 public sealed class SavedState
 {
     public string TempOriginal { get; set; }
@@ -109,11 +177,40 @@ public sealed class Config
 
     public SavedState Saved { get; set; } = new SavedState();
 
+    /// <summary>
+    /// 保护模式的四个资源轴阈值。属性名不叫 Protect：上面那个 Protect 是"绝不碰的进程名单"，
+    /// 两者同名会让旧配置里的进程数组直接反序列化失败。
+    /// </summary>
+    public ProtectThresholds ProtectCfg { get; set; } = new ProtectThresholds();
+
+    /// <summary>黑匣子（滚动状态日志）与异常退出取证包。</summary>
+    public BlackBoxSettings BlackBox { get; set; } = new BlackBoxSettings();
+
+    /// <summary>
+    /// 插件冲突规则表。默认只有 Element 3D 一条——它是 Adobe 官方唯一一篇具名第三方插件的
+    /// 崩溃专文；查不到官方或厂商出处的条目一律不收录，宁可漏报也不放大误报。
+    /// </summary>
+    public PluginRule[] PluginRules { get; set; } = DefaultPluginRules.ToArray();
+
+    /// <summary>默认规则表。Element.aex 文件名 ⚠️ 未在装有 E3D 的机器上核实，按常见安装名暂定。</summary>
+    public static readonly PluginRule[] DefaultPluginRules =
+    {
+        new PluginRule
+        {
+            File = "Element.aex",
+            Note = "Adobe 官方有此插件的崩溃专文：保持插件与 AE 最新；显存吃紧时降低设置或场景复杂度",
+            Source = "https://helpx.adobe.com/after-effects/desktop/troubleshooting/fixed-and-known-issues/how-to-avoid-crashes-and-caching-problems-with-video-copilot-ele.html"
+        }
+    };
+
     [JsonIgnore] public string ToolDir => Path.Combine(Root, "tool");
     [JsonIgnore] public string TempDir => Path.Combine(Root, "tmp");
     [JsonIgnore] public string CacheDir => Path.Combine(Root, "cache");
     [JsonIgnore] public string ConfigPath => Path.Combine(ToolDir, "memctl.json");
     [JsonIgnore] public string LogPath => Path.Combine(ToolDir, "memctl.log");
+    [JsonIgnore] public string BlackBoxPath => Path.Combine(ToolDir, "blackbox.log");
+    [JsonIgnore] public string BlackBoxPrevPath => Path.Combine(ToolDir, "blackbox.prev.log");
+    [JsonIgnore] public string IncidentsDir => Path.Combine(ToolDir, "incidents");
 
     /// <summary>
     /// 上次观测到的 AE 进程状态。放在工具目录而不是日志目录：日志会被截断，
@@ -249,6 +346,9 @@ public sealed class Config
             cfg.Editors ??= d.Editors;
             cfg.Protect ??= d.Protect;
             cfg.AeRoots ??= d.AeRoots;
+            cfg.ProtectCfg ??= new ProtectThresholds();
+            cfg.BlackBox ??= new BlackBoxSettings();
+            cfg.PluginRules ??= DefaultPluginRules.ToArray();
             return cfg;
         }
         catch { return null; }

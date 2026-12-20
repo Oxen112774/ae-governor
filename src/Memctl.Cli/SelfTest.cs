@@ -7,10 +7,15 @@ namespace memctl.Report;
 /// 内置自检。不依赖任何测试框架，`memctl selftest` 即可跑，
 /// 这样开源后别人 clone 下来不用装 xunit 也能验证核心逻辑。
 /// </summary>
-public static class SelfTest
+public static partial class SelfTest
 {
     private static int _pass;
     private static int _fail;
+
+    static partial void RunGpuTests();
+    static partial void RunEnvCheckTests();
+    static partial void RunBlackBoxTests();
+    static partial void RunProtectTests();
 
     private static void Check(string name, bool ok, string detail = null)
     {
@@ -329,6 +334,11 @@ public static class SelfTest
         Check("凭据识别能命中 password / 密钥，不误报普通数值",
             Diag.LooksSensitive("password = 123") && Diag.LooksSensitive("密钥：abc") &&
             !Diag.LooksSensitive("单帧 12.3 MB"));
+
+        RunGpuTests();
+        RunEnvCheckTests();
+        RunBlackBoxTests();
+        RunProtectTests();
 
         Console.WriteLine();
         Console.WriteLine($"通过 {_pass}，失败 {_fail}");

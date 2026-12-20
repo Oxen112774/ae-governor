@@ -19,6 +19,9 @@ plan.json
 guard-state.json
 memctl-report.jsx
 diag-*.txt
+blackbox.log
+blackbox.prev.log
+incidents/
 *.bak
 *.memctl.bak
 

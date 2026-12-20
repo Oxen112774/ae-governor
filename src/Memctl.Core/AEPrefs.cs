@@ -247,21 +247,28 @@ public sealed class AEPrefs
     /// </summary>
     public static string FindSupportFiles(Config cfg) => AePaths.KnownSupportFiles(cfg);
 
-    public static int CountPlugins(string supportFiles)
+    /// <summary>枚举 Plug-ins 目录下全部 .aex/.plugin。找不到目录返回 null（与"0 个"区分开）。</summary>
+    public static List<string> PluginFiles(string supportFiles)
     {
-        if (supportFiles == null) return -1;
+        if (supportFiles == null) return null;
         string dir = Path.Combine(supportFiles, "Plug-ins");
-        if (!Directory.Exists(dir)) return -1;
-        int n = 0;
+        if (!Directory.Exists(dir)) return null;
+        List<string> list = new List<string>();
         try
         {
             foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
             {
                 string e = Path.GetExtension(f).ToLowerInvariant();
-                if (e == ".aex" || e == ".plugin") n++;
+                if (e == ".aex" || e == ".plugin") list.Add(f);
             }
         }
         catch { }
-        return n;
+        return list;
+    }
+
+    public static int CountPlugins(string supportFiles)
+    {
+        List<string> files = PluginFiles(supportFiles);
+        return files == null ? -1 : files.Count;
     }
 }

@@ -81,6 +81,8 @@ public sealed class Sample
     public Snapshot System;
     public List<ProcEntry> Procs;
     public AeSignals Ae;
+    /// <summary>显存与页文件使用率。拿不到时 Available = false 且 Source 写明原因。</summary>
+    public GpuSample Gpu = new GpuSample { Available = false, Source = "不可用：尚未采样" };
 }
 
 /// <summary>
@@ -231,7 +233,19 @@ public sealed class Sampler
         if (_prev.Count > procs.Count * 2 + 64) Prune(procs);
 
         procs.Sort((a, b) => b.WorkingSet.CompareTo(a.WorkingSet));
-        return new Sample { System = Snapshot.Sample(), Procs = procs, Ae = ae };
+
+        // 显存取数失败绝不能拖垮整轮采样：拿不到就降级成"无法判定"
+        GpuSample gpu;
+        try
+        {
+            gpu = GpuProbe.Shared.Sample(procs);
+        }
+        catch (Exception ex)
+        {
+            gpu = new GpuSample { Available = false, Source = "不可用：" + ex.Message };
+        }
+
+        return new Sample { System = Snapshot.Sample(), Procs = procs, Ae = ae, Gpu = gpu };
     }
 
     private void Prune(List<ProcEntry> alive)

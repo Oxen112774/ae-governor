@@ -74,10 +74,19 @@ public sealed class UiMem
     public double TotalGB, AvailGB, UsedGB, PhysPct;
     public double CommitUsedGB, CommitLimitGB, CommitPct, CommitFreeGB;
 
-    /// <summary>提交过 90% 时系统随时可能杀进程，两条进度条都要转红。</summary>
-    public bool CommitHot => CommitPct >= 90;
+    /// <summary>提交危险线，由 UiState.Build 从 cfg.ProtectCfg 填入；默认 90 保持旧行为。</summary>
+    public double CommitCriticalPct = 90;
+
+    /// <summary>提交过危险线时系统随时可能杀进程，两条进度条都要转红。</summary>
+    public bool CommitHot => CommitPct >= CommitCriticalPct;
 
     public bool PhysHot => PhysPct >= 90;
+
+    // 显存（主适配器）。GpuKnown = false 时数值无意义，界面显示"无法判定（原因）"
+    public string GpuName = "";
+    public double GpuUsedGB, GpuTotalGB, GpuPct;
+    public bool GpuKnown, GpuHot;
+    public string GpuReason = "";
 }
 
 /// <summary>阶段区。Key 只用于取圆点颜色，文字一律走 PhaseNames，保证与终端叫法一致。</summary>
@@ -103,6 +112,8 @@ public sealed class UiAe
     public string ReserveCpu = "未设置";
     public string CacheDir, CacheMaxGB;
     public double CacheFreeGB = -1;
+    /// <summary>AE 全部进程的专用显存合计（MB），-1 = 拿不到。</summary>
+    public double GpuMB = -1;
 }
 
 /// <summary>一项体检结果。Fatal 置顶，可自动修的项在标题上标出来。</summary>
@@ -147,6 +158,7 @@ public sealed class UiState
     public UiAe Ae = new UiAe();
     public UiGuard Guard = new UiGuard();
     public UiBudget Budget;
+    public List<PressureReading> Pressure = new List<PressureReading>();
     public List<string> Advice = new List<string>();
     public List<string> Notes = new List<string>();
 
@@ -155,6 +167,11 @@ public sealed class UiState
     {
         Snapshot sys = s.System;
         PhasePolicy pol = PolicyTable.For(cfg.Intent, phase);
+        GpuSample gpu = s.Gpu;
+        GpuAdapter primary = gpu?.Primary;
+        bool gpuKnown = gpu != null && gpu.Available && primary != null &&
+                        primary.CapacityKnown && primary.UsageKnown && primary.DedicatedBytes > 0;
+        ProtectThresholds th = cfg.ProtectCfg ?? new ProtectThresholds();
 
         UiState st = new UiState
         {
@@ -169,7 +186,15 @@ public sealed class UiState
                 CommitUsedGB = sys.CommitUsedGB,
                 CommitLimitGB = sys.CommitLimitGB,
                 CommitPct = sys.CommitPct,
-                CommitFreeGB = sys.CommitFreeGB
+                CommitFreeGB = sys.CommitFreeGB,
+                CommitCriticalPct = th.CommitCriticalPct,
+                GpuName = primary?.Name ?? "",
+                GpuUsedGB = gpuKnown ? primary.UsedGB : 0,
+                GpuTotalGB = gpuKnown ? primary.TotalGB : 0,
+                GpuPct = gpuKnown ? primary.DedicatedPct : 0,
+                GpuKnown = gpuKnown,
+                GpuHot = gpuKnown && primary.DedicatedPct >= th.VramCriticalPct,
+                GpuReason = gpuKnown ? "" : (gpu?.Source ?? "没有显存数据")
             },
             Phase = new UiPhase
             {
@@ -189,10 +214,16 @@ public sealed class UiState
         st.Budget = UiBudget.From(cfg, sys.TotalGB, breq);
         st.Notes = b.Notes;
 
-        // 建议按收益排序：阻断项 → 致命/警告体检项 → 预算动作（Budget.Actions 本身就是收益序）
+        // 保护模式读数与建议（纯函数，不依赖边沿触发；面板每秒重算也只读不写）
+        st.Pressure = Protect.Read(cfg, s, prefs);
+        List<ProtectAdvice> protect = Protect.Evaluate(cfg, s, prefs, st.Pressure);
+
+        // 建议按收益排序：阻断项 → 保护建议 → 致命/警告体检项 → 预算动作（Budget.Actions 本身就是收益序）
         if (notices != null)
             foreach (ActionRecord n in notices.OrderByDescending(x => x.Blocking))
                 st.Advice.Add((n.Blocking ? "[阻断] " : "") + n.Reason);
+        foreach (ProtectAdvice a in protect)
+            st.Advice.Add(a.Text);
         foreach (UiGuardItem i in st.Guard.Items)
         {
             if (i.Level != GuardLevel.Fatal && i.Level != GuardLevel.Warn) continue;
@@ -277,7 +308,8 @@ public sealed class UiState
             ReserveCpu = string.IsNullOrEmpty(mfrReserve) ? "未设置" : mfrReserve + "%",
             CacheDir = cacheDir,
             CacheMaxGB = cacheMax,
-            CacheFreeGB = cacheFree
+            CacheFreeGB = cacheFree,
+            GpuMB = s.Gpu != null && s.Gpu.AeKnown ? s.Gpu.AeDedicatedMB : -1
         };
     }
 

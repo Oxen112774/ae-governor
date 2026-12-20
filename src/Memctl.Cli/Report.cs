@@ -27,6 +27,15 @@ public static class Report
         return new string('█', filled) + new string('░', width - filled);
     }
 
+    /// <summary>按终端显示宽度补空格（中文等全角字符占 2 列），让中文列对齐。</summary>
+    private static string PadCells(string text, int cells)
+    {
+        text ??= "";
+        int width = 0;
+        foreach (char ch in text) width += ch >= 0x2E80 ? 2 : 1;
+        return width >= cells ? text : text + new string(' ', cells - width);
+    }
+
     private static ConsoleColor PctColor(double pct) =>
         pct >= 95 ? ConsoleColor.Red :
         pct >= 88 ? ConsoleColor.Yellow :
@@ -222,6 +231,25 @@ public static class Report
             Console.WriteLine(hdd ? "机械盘（每次换页 = 一次寻道）" : "固态盘");
             Console.ResetColor();
         }
+
+        GpuSample gpu = o.Sample.Gpu;
+        GpuAdapter primary = gpu?.Primary;
+        bool gpuKnown = gpu != null && gpu.Available && primary != null &&
+                        primary.CapacityKnown && primary.UsageKnown && primary.DedicatedBytes > 0;
+        if (gpuKnown)
+        {
+            Console.Write("  显存       ");
+            Console.ForegroundColor = PctColor(primary.DedicatedPct);
+            Console.Write(Bar(primary.DedicatedPct, 22));
+            Console.ResetColor();
+            Console.WriteLine($"  {G(primary.UsedGB)} / {G(primary.TotalGB)} GB   {primary.DedicatedPct:F1}%   {primary.Name}");
+            if (gpu.AeKnown)
+                Console.WriteLine($"  AE 显存    {gpu.AeDedicatedMB:F0} MB（AfterFX 全部进程专用显存合计）");
+        }
+        else
+        {
+            Console.WriteLine("  显存      无法判定（" + (gpu?.Source ?? "没有显存数据") + "）");
+        }
         Rule();
 
         var (ptext, pcolor) = PhaseText(o.Phase);
@@ -231,6 +259,24 @@ public static class Report
         Console.ResetColor();
         Console.WriteLine($"   ·   {o.Policy.Rationale}");
         Rule();
+
+        if (o.Readings != null && o.Readings.Count > 0)
+        {
+            Console.WriteLine("  双阈值");
+            foreach (PressureReading r in o.Readings)
+            {
+                Console.ForegroundColor = r.Level switch
+                {
+                    PressureLevel.Critical => ConsoleColor.Red,
+                    PressureLevel.Watch => ConsoleColor.Yellow,
+                    _ => ConsoleColor.Green
+                };
+                Console.Write($"    {PadCells(r.ResourceText, 8)} {PadCells(r.LevelText, 4)}");
+                Console.ResetColor();
+                Console.WriteLine("  " + r.Actual);
+            }
+            Rule();
+        }
 
         if (ae.Exists)
         {
@@ -252,7 +298,10 @@ public static class Report
         Rule();
 
         List<string> findings = BuildFindings(cfg, s, procs, ae);
-        List<string> advice = BuildAdvice(cfg, s, pfs, ae);
+        List<string> advice = new List<string>();
+        if (o.Advice != null)
+            foreach (ProtectAdvice a in o.Advice) advice.Add(a.Text);
+        advice.AddRange(BuildAdvice(cfg, s, pfs, ae));
 
         Console.WriteLine("  判定");
         if (findings.Count == 0) Console.WriteLine("    · 目前没有明显问题");
@@ -267,10 +316,11 @@ public static class Report
     private static List<string> BuildFindings(Config cfg, Snapshot s, List<ProcEntry> procs, AeSignals ae)
     {
         List<string> f = new List<string>();
+        ProtectThresholds th = cfg.ProtectCfg ?? new ProtectThresholds();
 
-        if (s.CommitPct >= 90)
+        if (s.CommitPct >= th.CommitCriticalPct)
             f.Add($"提交内存 {s.CommitPct:F1}%，距上限只剩 {G(s.CommitFreeGB)} GB，再涨就可能直接杀掉进程");
-        else if (s.CommitPct >= 82)
+        else if (s.CommitPct >= th.CommitWarnPct)
             f.Add($"提交内存 {s.CommitPct:F1}%，已进入需要干预的区间");
 
         string[] pfs = AEPrefs.FindPagefiles();
@@ -371,6 +421,18 @@ public static class Report
             Console.WriteLine($"               {cacheDir}");
         }
 
+        GpuSample gpu = GpuProbe.Shared.Sample(procs);
+        GpuAdapter gpuPrimary = gpu?.Primary;
+        if (gpuPrimary != null && gpuPrimary.Evaluable)
+        {
+            Console.WriteLine($"    显存       {gpuPrimary.DedicatedPct:F1}% · {gpuPrimary.UsedGB:F1} / {gpuPrimary.TotalGB:F1} GB · {gpuPrimary.Name}" +
+                              (gpu.AeKnown ? $" · AE {gpu.AeDedicatedMB:F0} MB" : ""));
+        }
+        else
+        {
+            Console.WriteLine("    显存       无法判定（" + (gpu?.Source ?? "没有显存数据") + "）");
+        }
+
         if (detailed)
         {
             int plugs = AEPrefs.CountPlugins(AEPrefs.FindSupportFiles(cfg));
@@ -399,9 +461,22 @@ public static class Report
         lines.Add(new string('─', width));
         lines.Add($" 物理  [{Bar(physPct, 20)}] {G(s.UsedGB),5}/{G(s.TotalGB),5} GB   可用 {G(s.AvailGB)} GB");
         lines.Add($" 提交  [{Bar(s.CommitPct, 20)}] {G(s.CommitUsedGB),5}/{G(s.CommitLimitGB),5} GB   {s.CommitPct:F1}%");
+        GpuSample wgpu = o.Sample.Gpu;
+        GpuAdapter wp = wgpu?.Primary;
+        if (wp != null && wp.Evaluable)
+            lines.Add($" 显存  [{Bar(wp.DedicatedPct, 20)}] {wp.UsedGB,5:F1}/{wp.TotalGB,5:F1} GB   {wp.DedicatedPct:F1}%   {wp.Name}");
+        else
+            lines.Add($" 显存  无法判定（{wgpu?.Source ?? "没有显存数据"}）");
         lines.Add(new string('─', width));
         lines.Add($" 阶段  {ptext}");
         lines.Add($" 动作  {o.Policy.Rationale}");
+        if (o.Readings != null && o.Readings.Count > 0)
+        {
+            List<string> parts = new List<string>();
+            foreach (PressureReading r in o.Readings)
+                parts.Add(r.ResourceText + " " + (r.Known ? r.Pct.ToString("F0") + "% " + r.LevelText : "无法判定"));
+            lines.Add(" 压力  " + string.Join(" · ", parts));
+        }
         lines.Add(new string('─', width));
 
         int max = verbose ? 10 : 6;

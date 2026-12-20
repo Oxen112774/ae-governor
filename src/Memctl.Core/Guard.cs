@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using memctl.Probe;
 
 namespace memctl.Core;
 
@@ -335,6 +336,8 @@ public static class Guard
         Safe(rep, "上次退出", () => CheckLastExit(cfg, rep));
         Safe(rep, "自动保存", () => CheckAutoSave(rep, prefs));
         Safe(rep, "GPU 硬件加速", () => CheckGpu(rep, prefs));
+        Safe(rep, "环境预检", () => rep.Items.AddRange(
+            EnvCheck.Run(cfg, Snapshot.Sample(), GpuProbe.Shared.Sample(null), prefs, rep)));
 
         return rep;
     }

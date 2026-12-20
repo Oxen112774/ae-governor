@@ -373,6 +373,8 @@ internal sealed class PanelForm : Form
     // 内存
     private readonly Label _memIntent, _physValue, _commitValue, _availValue, _commitFreeValue;
     private readonly Bar _physBar, _commitBar;
+    private readonly Label _vramCap, _vramValue, _aeGpuValue;
+    private readonly Bar _vramBar;
 
     // 阶段
     private readonly Dot _phaseDot;
@@ -505,7 +507,8 @@ internal sealed class PanelForm : Form
 
         // ── 六张卡片，顺序固定 ──
         Card memCard = BuildMemCard(out _memIntent, out _physValue, out _physBar,
-            out _commitValue, out _commitBar, out _availValue, out _commitFreeValue);
+            out _commitValue, out _commitBar, out _availValue, out _commitFreeValue,
+            out _vramValue, out _vramBar, out _vramCap, out _aeGpuValue);
         StackAdd(_stack, memCard);
 
         Card phaseCard = BuildPhaseCard(out _phaseDot, out _phaseText, out _phaseWhy);
@@ -662,7 +665,8 @@ internal sealed class PanelForm : Form
     // ── 六张卡片 ────────────────────────────────────────────────
 
     private Card BuildMemCard(out Label intent, out Label physValue, out Bar physBar,
-        out Label commitValue, out Bar commitBar, out Label avail, out Label commitFree)
+        out Label commitValue, out Bar commitBar, out Label avail, out Label commitFree,
+        out Label vramValue, out Bar vramBar, out Label vramCap, out Label aeGpuValue)
     {
         Card card = new Card("内存");
         intent = card.Sub;
@@ -675,16 +679,24 @@ internal sealed class PanelForm : Form
         commitValue = Value();
         card.Add(ProgressLine("提交内存", commitValue, commitBar), 0, Px(14));
 
+        vramBar = new Bar();
+        vramValue = Value();
+        Label cap = null;
+        card.Add(ProgressLine("显存", vramValue, vramBar, c => cap = c), 0, Px(14));
+        vramCap = cap;
+
         card.Add(KeyRow("可用物理", out WrapLabel availWrap));
         avail = availWrap;
         card.Add(KeyRow("提交余量", out WrapLabel freeWrap), Px(6), 0);
         commitFree = freeWrap;
+        card.Add(KeyRow("AE 显存", out WrapLabel gpuWrap), Px(6), 0);
+        aeGpuValue = gpuWrap;
 
         return card;
     }
 
     /// <summary>一条"说明 + 数值 + 进度条"。数值右对齐，和进度条长度一眼能对上。</summary>
-    private TableLayoutPanel ProgressLine(string caption, Label value, Bar bar)
+    private TableLayoutPanel ProgressLine(string caption, Label value, Bar bar, Action<Label> onCaption = null)
     {
         TableLayoutPanel line = Stack();
 
@@ -713,6 +725,7 @@ internal sealed class PanelForm : Form
         };
         value.Anchor = AnchorStyles.Right;
         value.Margin = new Padding(Px(8), 0, 0, 0);
+        onCaption?.Invoke(cap);
         head.Controls.Add(cap, 0, 0);
         head.Controls.Add(value, 1, 0);
 
@@ -1060,7 +1073,7 @@ internal sealed class PanelForm : Form
             Outcome o = _latest?.Invoke();
             if (o?.Sample != null)
             {
-                try { notices = Preflight.Check(_cfg, o.Sample.System, o.Sample.Ae, prefs); }
+                try { notices = Preflight.Check(_cfg, o.Sample, o.Sample.Ae, prefs); }
                 catch { }
             }
 
@@ -1098,7 +1111,20 @@ internal sealed class PanelForm : Form
         _commitBar.Set(m.CommitPct, m.CommitHot);
         _availValue.Text = $"{m.AvailGB:F2} GB";
         _commitFreeValue.Text = $"{m.CommitFreeGB:F2} GB" +
-                                (m.CommitHot ? "　提交已过 90%，随时可能杀进程" : "");
+                                (m.CommitHot ? $"　提交已过 {m.CommitCriticalPct:F0}%，随时可能杀进程" : "");
+
+        if (m.GpuKnown)
+        {
+            _vramCap.Text = "显存" + (string.IsNullOrEmpty(m.GpuName) ? "" : " · " + m.GpuName);
+            _vramValue.Text = $"{m.GpuUsedGB:F1} / {m.GpuTotalGB:F1} GB · {m.GpuPct:F0}%";
+            _vramBar.Set(m.GpuPct, m.GpuHot);
+        }
+        else
+        {
+            _vramCap.Text = "显存";
+            _vramValue.Text = "无法判定（" + m.GpuReason + "）";
+            _vramBar.Set(0, false);
+        }
 
         // ── 阶段 ──
         UiPhase p = st.Phase;
@@ -1117,6 +1143,7 @@ internal sealed class PanelForm : Form
         _aeProcs.Text = a.Found ? $"{a.Procs} 个 AfterFX 进程" : "—";
         _aeWs.Text = a.Procs > 0 ? $"{a.WsMB:F0} MB" : "—";
         _aePriv.Text = a.Procs > 0 ? $"{a.PrivMB:F0} MB" : "—";
+        _aeGpuValue.Text = a.GpuMB >= 0 ? $"{a.GpuMB:F0} MB" : "无法判定";
         _aeMfr.Text = (a.MfrOn ? "开启 · " : "关闭 · ") + a.Mfr + " · 预留 CPU " + a.ReserveCpu;
         _aeCache.Text = string.IsNullOrEmpty(a.CacheDir)
             ? "偏好里没有磁盘缓存项"

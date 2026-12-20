@@ -53,6 +53,8 @@ internal static class Program
                     return CmdPreflight();
                 case "guard":
                     return CmdGuard(flags.Contains("fix"));
+                case "blackbox":
+                    return CmdBlackbox(flags);
                 case "budget":
                     return CmdBudget(flags);
                 case "plan":
@@ -102,6 +104,8 @@ internal static class Program
         Console.WriteLine("  memctl trim [--with-editor]   立刻回收一轮");
         Console.WriteLine("  memctl preflight              渲染前预检，有阻断项返回非零");
         Console.WriteLine("  memctl guard [--fix]          AE 崩溃风险体检；--fix 只修可安全回退的项");
+        Console.WriteLine("  memctl blackbox [--tail=N] [--pack] [--open]");
+        Console.WriteLine("                                黑匣子滚动日志与异常退出取证包");
         Console.WriteLine("  memctl budget [--w= --h= --depth= --fps= --layers=]");
         Console.WriteLine("                                按当前内存评估这套工程规格能不能跑");
         Console.WriteLine("  memctl plan                   预渲染清单（需先 --emit 并在 AE 里跑过）");
@@ -168,7 +172,7 @@ internal static class Program
             try { Console.CursorVisible = false; } catch { }
         }
 
-        Governor gov = new Governor(_cfg);
+        Governor gov = new Governor(_cfg, monitor: true, host: "memctl-watch");
         Stopwatch sw = Stopwatch.StartNew();
         long ticks = 0;
         Outcome last = null;
@@ -200,8 +204,21 @@ internal static class Program
 
     private static int CmdDaemon()
     {
-        Governor gov = new Governor(_cfg);
+        Governor gov = new Governor(_cfg, monitor: true, host: "memctl-daemon");
         Log.Write(_cfg.LogPath, "daemon 启动");
+
+        // 启动时跑一次环境预检，把值得处理的项写进日志（无界面宿主只能靠日志看）
+        try
+        {
+            GuardReport rep = Guard.Run(_cfg);
+            foreach (GuardItem it in rep.Items)
+            {
+                if (it.Level != GuardLevel.Warn && it.Level != GuardLevel.Fatal) continue;
+                Log.Write(_cfg.LogPath, $"[环境预检] {it.LevelText} {it.Title}：{it.Actual}");
+            }
+        }
+        catch (Exception ex) { Log.Write(_cfg.LogPath, "daemon 启动预检异常：" + ex.Message); }
+
         while (true)
         {
             Outcome o = gov.Tick();
@@ -221,6 +238,12 @@ internal static class Program
         }
         foreach (ActionRecord n in o.Notices)
             Log.Write(_cfg.LogPath, $"[{o.Phase}] 预检 {n.Reason}");
+        if (o.HealthEvents != null)
+            foreach (HealthEvent e in o.HealthEvents)
+                Log.Write(_cfg.LogPath, $"[health] {e.Kind} {e.Text}");
+        if (o.Advice != null)
+            foreach (ProtectAdvice a in o.Advice)
+                Log.Write(_cfg.LogPath, "[保护] " + a.Text);
     }
 
     private static string FlagValue(HashSet<string> flags, string name)
@@ -240,7 +263,7 @@ internal static class Program
         Console.WriteLine();
         Report.Report.Head("渲染前预检");
         Report.Report.Rule();
-        List<ActionRecord> list = Preflight.Check(_cfg, s.System, s.Ae, prefs);
+        List<ActionRecord> list = Preflight.Check(_cfg, s, s.Ae, prefs);
 
         bool blocking = false;
         foreach (ActionRecord a in list)
@@ -341,6 +364,87 @@ internal static class Program
         GuardLevel.Info => ConsoleColor.Cyan,
         _ => ConsoleColor.Green
     };
+
+    /// <summary>黑匣子：查看滚动状态日志、手工打取证包、打开取证包目录。</summary>
+    private static int CmdBlackbox(HashSet<string> flags)
+    {
+        if (flags.Contains("open"))
+        {
+            try
+            {
+                Directory.CreateDirectory(_cfg.IncidentsDir);
+                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + _cfg.IncidentsDir + "\"") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  打不开目录：" + ex.Message);
+                return 1;
+            }
+            return 0;
+        }
+
+        if (flags.Contains("pack"))
+        {
+            Console.WriteLine();
+            Report.Report.Head("立即生成取证包");
+            Report.Report.Rule();
+            GuardState st = Guard.ReadState(_cfg);
+            string zip = BlackBox.PackIncident(_cfg, st, "手动打包（memctl blackbox --pack）");
+            if (zip == null)
+            {
+                Console.WriteLine("  打包失败，详见 " + _cfg.LogPath);
+                Console.WriteLine();
+                return 1;
+            }
+            Console.WriteLine("  已生成   " + zip);
+            Console.WriteLine("  大小     " + new FileInfo(zip).Length + " 字节");
+            Console.WriteLine("  说明     除 ae-log-tail.txt 外只含路径与数值；转发前请检查 manifest.txt。");
+            Console.WriteLine();
+            Log.Write(_cfg.LogPath, "blackbox pack " + zip);
+            return 0;
+        }
+
+        int tail = 20;
+        string tv = FlagValue(flags, "tail");
+        if (tv != null && int.TryParse(tv, out int n) && n > 0) tail = n;
+
+        Console.WriteLine();
+        Report.Report.Head("黑匣子");
+        Report.Report.Rule();
+        List<string> lines = BlackBox.Tail(_cfg, tail);
+        if (lines.Count == 0)
+        {
+            Console.WriteLine("  还没有记录。运行 memctl watch / daemon 或托盘常驻后会持续写入。");
+        }
+        else
+        {
+            foreach (string l in lines) Console.WriteLine("  " + l);
+        }
+        Report.Report.Rule();
+
+        string sizeText = "未生成";
+        try
+        {
+            if (File.Exists(_cfg.BlackBoxPath)) sizeText = new FileInfo(_cfg.BlackBoxPath).Length + " 字节";
+        }
+        catch { }
+        Console.WriteLine("  滚动日志  " + _cfg.BlackBoxPath + "（" + sizeText + "）");
+
+        List<string> incidents = BlackBox.ListIncidents(_cfg);
+        Console.WriteLine("  取证包    " + _cfg.IncidentsDir + "（" + incidents.Count + " 个）");
+        int shown = 0;
+        foreach (string f in incidents)
+        {
+            if (shown++ >= 8) { Console.WriteLine("    … 另有 " + (incidents.Count - 8) + " 个"); break; }
+            string len = "";
+            try { len = "  " + new FileInfo(f).Length + " 字节"; } catch { }
+            Console.WriteLine("    " + Path.GetFileName(f) + len);
+        }
+        Console.WriteLine();
+        Console.WriteLine("  用法  memctl blackbox --tail=50 | --pack | --open");
+        Console.WriteLine();
+        return 0;
+    }
 
     private static int CmdBudget(HashSet<string> flags)
     {

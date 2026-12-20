@@ -16,9 +16,10 @@ public static class Preflight
         return Math.Min(n, Math.Max(2, cfg.MaxConcurrentFrames));
     }
 
-    public static List<ActionRecord> Check(Config cfg, Snapshot s, AeSignals ae, AEPrefs prefs)
+    public static List<ActionRecord> Check(Config cfg, Sample sample, AeSignals ae, AEPrefs prefs)
     {
         List<ActionRecord> list = new List<ActionRecord>();
+        Snapshot s = sample?.System ?? new Snapshot();
 
         void Add(string reason, bool blocking = false) =>
             list.Add(new ActionRecord
@@ -78,11 +79,15 @@ public static class Preflight
                 Add($"页文件在机械盘 {pf} 上。渲染时内存一旦不够，换页就是纯等待。");
         }
 
-        // 6. 插件规模
-        int plugs = AEPrefs.CountPlugins(AEPrefs.FindSupportFiles(cfg));
-        if (plugs >= cfg.PluginWarnCount)
-            Add($"装了 {plugs} 个插件。插件不是线性叠加的：每个都可能在渲染时要求自己的缓冲区，" +
-                $"每多一路并发就多一份。");
+        // 6. 环境预检（页文件过小 / 缓存盘 / 版本 / 插件冲突 / 显卡环境）
+        //    插件数量检查已挪进 EnvCheck，这里不再重复出一份
+        foreach (GuardItem item in EnvCheck.Run(cfg, s, sample?.Gpu, prefs, new GuardReport()))
+        {
+            if (item.Level == GuardLevel.Warn)
+                Add(item.Title + "：" + item.Actual + (string.IsNullOrEmpty(item.Advice) ? "" : "。" + item.Advice));
+            else if (item.Level == GuardLevel.Fatal)
+                Add(item.Title + "：" + item.Actual + (string.IsNullOrEmpty(item.Advice) ? "" : "。" + item.Advice), blocking: true);
+        }
 
         if (list.Count == 0) Add("没有发现渲染前需要处理的问题。");
         return list;

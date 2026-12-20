@@ -326,4 +326,53 @@ public static class Native
         }
         finally { CloseHandle(token); }
     }
+
+    // ── PDH：GPU 显存与页文件使用率 ──────────────────────────────
+    // 用 P/Invoke 而不是 System.Diagnostics.PerformanceCounter：后者要额外的 NuGet 包，本项目不加依赖。
+    // 计数器名必须用 PdhAddEnglishCounterW 加英文名，中文系统上才认得。
+
+    public const uint PDH_FMT_DOUBLE = 0x00000200;
+    /// <summary>字节数会超过 Int32 上限（实测 3.3 GB 已超），必须用 64 位。</summary>
+    public const uint PDH_FMT_LARGE = 0x00000400;
+    public const uint PDH_FMT_NOCAP100 = 0x00008000;
+    public const uint PDH_MORE_DATA = 0x800007D2;
+    public const uint PDH_NO_DATA = 0x800007D5;
+    public const uint PDH_CSTATUS_VALID_DATA = 0x00000000;
+    public const uint PDH_CSTATUS_NEW_DATA = 0x00000001;
+
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    public struct PDH_FMT_COUNTERVALUE
+    {
+        [FieldOffset(0)] public uint CStatus;
+        [FieldOffset(8)] public long largeValue;
+        [FieldOffset(8)] public double doubleValue;
+    }
+
+    /// <summary>x64 下 24 字节：szName 在 0，CStatus 在 8，数值在 16。用 Sequential 让封送器按指针对齐。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PDH_FMT_COUNTERVALUE_ITEM
+    {
+        public IntPtr szName;
+        public PDH_FMT_COUNTERVALUE FmtValue;
+    }
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    public static extern uint PdhOpenQueryW(string dataSource, IntPtr userData, out IntPtr query);
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    public static extern uint PdhAddEnglishCounterW(IntPtr query, string path, IntPtr userData, out IntPtr counter);
+
+    [DllImport("pdh.dll")]
+    public static extern uint PdhCollectQueryData(IntPtr query);
+
+    /// <summary>
+    /// 两次调用：buffer 传 IntPtr.Zero 得到所需字节数（返回 PDH_MORE_DATA），
+    /// 分配后再调一次。buffer 由调用方用 Marshal.AllocHGlobal 分配，用 Marshal.FreeHGlobal 释放。
+    /// </summary>
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    public static extern uint PdhGetFormattedCounterArrayW(IntPtr counter, uint format,
+        ref uint bufferSize, ref uint itemCount, IntPtr buffer);
+
+    [DllImport("pdh.dll")]
+    public static extern uint PdhCloseQuery(IntPtr query);
 }

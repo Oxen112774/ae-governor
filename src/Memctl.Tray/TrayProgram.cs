@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -95,31 +96,14 @@ internal sealed class TrayContext : ApplicationContext
     /// <summary>"把面板叫出来"的请求。别的进程或本进程都能置位，UI 线程在 Refresh 里消费。</summary>
     private volatile bool _showPanel;
 
-    /// <summary>未响应计数与"同一次卡死只提示一次"的状态。</summary>
-    private readonly HungWatcher _hung = new();
-
-    /// <summary>缓存的 AE 主窗口句柄。进程换了或句柄失效才重新找。</summary>
-    private IntPtr _aeHwnd = IntPtr.Zero;
-    private int _aeHwndPid;
-
-    /// <summary>上一轮 AE 是否在运行，用来捕捉"从有到无"这个边沿。</summary>
-    private bool _aeWasRunning;
-
-    /// <summary>状态文件的上次写入依据：阶段变化或超过 15 秒才重写，避免每 2 秒一次磁盘写。</summary>
-    private int _healthPid;
-    private string _healthPhase;
-    private DateTime _healthAt = DateTime.MinValue;
-
-    /// <summary>待发气泡。采样线程只入队，UI 线程负责真正弹出来。</summary>
-    private volatile string _pendingTitle;
-    private volatile string _pendingText;
-    private volatile ToolTipIcon _pendingIcon;
+    /// <summary>待发气泡。采样线程只入队，UI 线程负责真正弹出来（每次刷新弹一条）。</summary>
+    private readonly ConcurrentQueue<(string Title, string Text, ToolTipIcon Icon)> _balloons = new();
 
     public TrayContext(bool openPanelNow)
     {
         _cfg = Config.Load();
         Native.EnablePrivileges();
-        _gov = new Governor(_cfg);
+        _gov = new Governor(_cfg, monitor: true, host: "memctl-tray");
 
         BuildIcons();
         _menu = new ContextMenuStrip();
@@ -156,6 +140,7 @@ internal sealed class TrayContext : ApplicationContext
         };
         _menu.Items.Add(_autoStart);
         _menu.Items.Add(Item("打开日志", OpenLog));
+        _menu.Items.Add(Item("打开取证包目录", OpenIncidents));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(Item("退出", ExitApp));
 
@@ -232,6 +217,25 @@ internal sealed class TrayContext : ApplicationContext
 
         // 带 --panel 启动时直接把面板打开，省掉一次点击
         if (openPanelNow) OpenPanel();
+
+        // 启动环境预检放线程池：reg.exe / 扫插件目录可能花一两秒，不能拖慢托盘出现
+        ThreadPool.QueueUserWorkItem(_ => StartupEnvCheck());
+    }
+
+    /// <summary>启动时跑一次体检，有值得处理的项就提示一次；只弹一次，不反复打扰。</summary>
+    private void StartupEnvCheck()
+    {
+        try
+        {
+            GuardReport rep = Guard.Run(_cfg);
+            int n = rep.Count(GuardLevel.Warn) + rep.Count(GuardLevel.Fatal);
+            if (n > 0) QueueBalloon("环境预检", $"发现 {n} 项值得处理，打开面板查看详情", ToolTipIcon.Warning);
+            Log.Write(_cfg.LogPath, $"tray 启动环境预检 warn={rep.Count(GuardLevel.Warn)} fatal={rep.Count(GuardLevel.Fatal)}");
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "tray 启动环境预检异常：" + ex.Message);
+        }
     }
 
     /// <summary>
@@ -284,129 +288,40 @@ internal sealed class TrayContext : ApplicationContext
                 Log.Write(_cfg.LogPath, "tray tick 异常：" + ex.Message);
             }
 
-            // 崩溃/未响应属于观测，不算"干预"，所以暂停时也照报
-            if (o != null) WatchHealth(o);
+            // 崩溃/未响应属于观测，不算"干预"，所以暂停时也照报（Peek 也会喂健康观测）
+            if (o != null) HandleHealth(o);
 
             for (int i = 0; i < 4 && _running; i++) Thread.Sleep(500);
         }
     }
 
     /// <summary>
-    /// 崩溃与未响应的观测。用同一轮采样结果判"从有到无"，不额外枚举进程。
-    /// 气泡只入队、由 UI 线程发：NotifyIcon 不是线程安全的，采样线程直接弹会偶发丢提示。
+    /// 把 Core 产出的健康事件变成气泡。事件判定与取证已下沉到 AeHealthWatcher，
+    /// 托盘只负责显示；未响应与异常退出的气泡文案逐字保留自旧实现。
     /// </summary>
-    private void WatchHealth(Outcome o)
+    private void HandleHealth(Outcome o)
     {
-        AeSignals ae = o.Sample.Ae;
-        bool running = ae != null && ae.Exists;
-
-        if (running)
+        if (o?.HealthEvents == null) return;
+        foreach (HealthEvent e in o.HealthEvents)
         {
-            int pid = FirstAePid();
-            if (pid > 0)
-            {
-                // 每轮都写状态文件没有意义：阶段变化或过了 15 秒才刷新一次，
-                // 这样"最后观察时间"的精度够用，也不会把磁盘写成筛子。
-                string phase = o.Phase.ToString();
-                if (pid != _healthPid ||
-                    !string.Equals(phase, _healthPhase, StringComparison.Ordinal) ||
-                    (DateTime.UtcNow - _healthAt).TotalSeconds >= 15)
-                {
-                    Guard.RecordRunning(_cfg, pid, phase, ae.PrivateMB, ae.WorkingSetMB);
-                    _healthPid = pid;
-                    _healthPhase = phase;
-                    _healthAt = DateTime.UtcNow;
-                }
-
-                if (_aeHwnd == IntPtr.Zero || _aeHwndPid != pid)
-                {
-                    _aeHwnd = Native.FindMainWindow(pid);
-                    _aeHwndPid = pid;
-                }
-
-                if (_hung.Feed(Native.IsWindowHung(_aeHwnd)))
-                {
-                    QueueBalloon("AE 未响应",
-                        $"主窗口已连续 {HungWatcher.DefaultThreshold} 次采样（约 {HungWatcher.DefaultThreshold * 2} 秒）没有响应。" +
-                        "先别急着手动结束进程——崩溃日志往往就差最后几行。",
-                        ToolTipIcon.Warning);
-                }
-            }
-            _aeWasRunning = true;
-            return;
-        }
-
-        if (!_aeWasRunning) return;
-
-        _aeWasRunning = false;
-        _aeHwnd = IntPtr.Zero;
-        _aeHwndPid = 0;
-        _hung.Feed(false);
-
-        GuardState st = Guard.ReadState(_cfg);
-        ExitVerdict verdict = Guard.ClassifyExit(st, false, PrefsWriteUtc());
-        if (verdict == ExitVerdict.Suspect && st != null)
-        {
-            QueueBalloon("AE 异常退出",
-                $"崩溃前的状态已记录：阶段 {st.Phase ?? "未知"} · 私有 {st.PrivateMB:F0} MB · 最后观察 {st.LastSeenUtc.ToLocalTime():HH:mm:ss}。",
-                ToolTipIcon.Error);
-        }
-        else if (verdict == ExitVerdict.Clean)
-        {
-            Log.Write(_cfg.LogPath, "tray AE 正常退出（偏好文件在其后被回写过）");
+            Log.Write(_cfg.LogPath, $"tray 健康事件 {e.Kind}：{e.Text}");
+            if (string.IsNullOrEmpty(e.Title)) continue;
+            ToolTipIcon icon = e.Kind == HealthEventKind.AbnormalExit ? ToolTipIcon.Error : ToolTipIcon.Warning;
+            QueueBalloon(e.Title, e.Text, icon);
         }
     }
 
     private void QueueBalloon(string title, string text, ToolTipIcon icon)
     {
-        _pendingTitle = title;
-        _pendingText = text;
-        _pendingIcon = icon;
+        _balloons.Enqueue((title, text, icon));
         Log.Write(_cfg.LogPath, "tray 气泡：" + title);
     }
 
     /// <summary>在 UI 线程把待发气泡弹出去。没有待发内容时什么也不做。</summary>
     private void FlushBalloon()
     {
-        string title = _pendingTitle;
-        if (title == null) return;
-
-        string text = _pendingText;
-        ToolTipIcon icon = _pendingIcon;
-        _pendingTitle = null;
-        _pendingText = null;
-
-        _icon.ShowBalloonTip(8000, title, text, icon);
-    }
-
-    private static int FirstAePid()
-    {
-        Process[] ps = Array.Empty<Process>();
-        try
-        {
-            ps = Process.GetProcessesByName("AfterFX");
-            return ps.Length > 0 ? ps[0].Id : 0;
-        }
-        catch { return 0; }
-        finally
-        {
-            foreach (Process p in ps) p.Dispose();
-        }
-    }
-
-    /// <summary>
-    /// 主偏好文件的最后写入时间。AE 正常退出会把整份偏好回写，
-    /// 这是外部唯一能拿到的收尾痕迹；拿不到就宁可判成"疑似异常退出"。
-    /// </summary>
-    private DateTime? PrefsWriteUtc()
-    {
-        try
-        {
-            AEPrefs prefs = AEPrefs.Find(_cfg);
-            if (prefs == null) return null;
-            return File.GetLastWriteTimeUtc(prefs.FilePath);
-        }
-        catch { return null; }
+        if (!_balloons.TryDequeue(out var b)) return;
+        _icon.ShowBalloonTip(8000, b.Title, b.Text, b.Icon);
     }
 
     private void LogActions(Outcome o)
@@ -417,6 +332,9 @@ internal sealed class TrayContext : ApplicationContext
             if (a.Kind == ActionKind.MemoryPriority) continue;
             Log.Write(_cfg.LogPath, $"[{o.Phase}] {a.Tag} {a.Target} {a.MB:F0}MB — {a.Reason}");
         }
+        if (o.Advice != null)
+            foreach (ProtectAdvice a in o.Advice)
+                Log.Write(_cfg.LogPath, "[保护] " + a.Text);
     }
 
     private void Refresh()
@@ -455,6 +373,9 @@ internal sealed class TrayContext : ApplicationContext
         string tip = _paused
             ? $"memctl · 已暂停 · {s.CommitPct:F0}%"
             : $"memctl · {text} {s.CommitPct:F0}% · {editor}";
+        GpuAdapter gp = o.Sample.Gpu?.Primary;
+        if (!_paused && ae.Exists && gp != null && gp.Evaluable)
+            tip += $" · 显存 {gp.DedicatedPct:F0}%";
         _icon.Text = tip.Length > 63 ? tip[..63] : tip;
 
         _header.Text = _paused
@@ -492,6 +413,23 @@ internal sealed class TrayContext : ApplicationContext
             if (!AlertAllowed()) break;
             _icon.ShowBalloonTip(8000, "预检发现阻断项", n.Reason, ToolTipIcon.Error);
             break;
+        }
+
+        // 保护模式：危险级不受 120 秒冷却限制；警告级沿用冷却。
+        // Advice 已经由 ProtectTracker 做过边沿触发与 10 分钟重复间隔，这里只负责显示。
+        if (o.Advice != null)
+        {
+            foreach (ProtectAdvice adv in o.Advice)
+            {
+                if (adv.Level == PressureLevel.Critical)
+                {
+                    _icon.ShowBalloonTip(8000, "保护模式 · 危险", adv.Text, ToolTipIcon.Error);
+                }
+                else if (adv.Level == PressureLevel.Watch && AlertAllowed())
+                {
+                    _icon.ShowBalloonTip(8000, "保护模式 · 警告", adv.Text, ToolTipIcon.Warning);
+                }
+            }
         }
     }
 
@@ -606,7 +544,7 @@ internal sealed class TrayContext : ApplicationContext
         try
         {
             Sample s = new Sampler().Collect(_cfg);
-            List<ActionRecord> list = Preflight.Check(_cfg, s.System, s.Ae, AEPrefs.Find(_cfg));
+            List<ActionRecord> list = Preflight.Check(_cfg, s, s.Ae, AEPrefs.Find(_cfg));
             bool blocking = list.Any(x => x.Blocking);
 
             string body = string.Join(Environment.NewLine,
@@ -690,6 +628,19 @@ internal sealed class TrayContext : ApplicationContext
         catch (Exception ex)
         {
             MessageBox.Show(ex.Message, "打不开日志", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void OpenIncidents()
+    {
+        try
+        {
+            Directory.CreateDirectory(_cfg.IncidentsDir);
+            Process.Start(new ProcessStartInfo("explorer.exe", "\"" + _cfg.IncidentsDir + "\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "打不开取证包目录", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
