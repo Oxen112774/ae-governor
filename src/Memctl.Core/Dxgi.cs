@@ -17,15 +17,19 @@ public sealed class DxgiAdapterInfo
 }
 
 /// <summary>
-/// 适配器枚举。只调 IDXGIFactory1::EnumAdapters1 和 IDXGIAdapter1::GetDesc1，
+/// 适配器枚举。只调 IDXGIFactory::EnumAdapters 和 IDXGIAdapter::GetDesc，
 /// 不建设备、不碰渲染——要的只有"这块卡有多少专用显存、LUID 是什么"。
-/// LUID 是把 DXGI 的容量和性能计数器的用量对到同一块卡上的唯一钥匙。
+/// LUID 是把 DXGI 的容量和性能计数器的用量对到同一块卡上的唯一钥匙：
+/// PDH 适配器实例名形如 luid_0x00000000_0x0000DC33_phys_0，与 AdapterLuid 的
+/// 低 32 位 / 高 32 位一一对应。
+///
+/// 为什么不用 EnumAdapters1 / GetDesc1：在 Windows 10 22H2 + NVIDIA 32.0.16.2101 的
+/// 实测环境里，CreateDXGIFactory1 返回的工厂调 EnumAdapters1 会报 0x887A0001
+/// （DXGI_ERROR_INVALID_CALL），而同一工厂的 EnumAdapters + GetDesc 正常。
+/// 容量判断用不到 Flags，EnumAdapters 足够；软件适配器改按厂商号过滤。
 ///
 /// 容量只认 DXGI：WMI 的 AdapterRAM 是 uint32 封顶，8 GB 卡最多报 4 GB，不能用于容量判断；
 /// 注册表 qwMemorySize 不是所有驱动都会写，也不能依赖。
-/// LUID 是把 DXGI 的容量和性能计数器的用量对到同一块卡上的唯一钥匙：
-/// PDH 适配器实例名形如 luid_0x00000000_0x0000DC33_phys_0，与 ADAPTER_DESC1.AdapterLuid 的
-/// 低 32 位 / 高 32 位一一对应。
 ///
 /// 虚表槽位顺序：IDXGIObject 的四个方法按 dxgi.h 是 SetPrivateData / SetPrivateDataInterface /
 /// GetPrivateData / GetParent。没用到的方法也要占位，少一个槽位后面全错。
@@ -33,10 +37,11 @@ public sealed class DxgiAdapterInfo
 internal static class Dxgi
 {
     public const int DXGI_ERROR_NOT_FOUND = unchecked((int)0x887A0002);
-    private const uint DXGI_ADAPTER_FLAG_SOFTWARE = 2;
+    /// <summary>Microsoft Basic Render Driver / WARP 的 PCI 厂商号。</summary>
+    private const uint VendorMicrosoft = 0x1414;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct ADAPTER_DESC1
+    public struct DXGI_ADAPTER_DESC
     {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
         public uint VendorId;
@@ -47,9 +52,10 @@ internal static class Dxgi
         public UIntPtr DedicatedSystemMemory;
         public UIntPtr SharedSystemMemory;
         public long AdapterLuid;       // LUID = { DWORD LowPart; LONG HighPart; }，小端下低 32 位在前
-        public uint Flags;
     }
 
+    // 注意：接口 GUID 必须是 IDXGIFactory1（CreateDXGIFactory1 只接受它），
+    // 但这里只声明到 IDXGIFactory 的 8 个方法——EnumAdapters 与 GetDesc 已经够用。
     [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IDXGIFactory1
     {
@@ -58,18 +64,15 @@ internal static class Dxgi
         [PreserveSig] int SetPrivateDataInterface(ref Guid guid, IntPtr unk);
         [PreserveSig] int GetPrivateData(ref Guid guid, ref uint size, IntPtr data);
         [PreserveSig] int GetParent(ref Guid guid, out IntPtr parent);
-        // IDXGIFactory（占位）
-        [PreserveSig] int EnumAdapters(uint index, out IntPtr adapter);
+        // IDXGIFactory
+        [PreserveSig] int EnumAdapters(uint index, out IDXGIAdapter adapter);
         [PreserveSig] int MakeWindowAssociation(IntPtr hWnd, uint flags);
         [PreserveSig] int CreateSwapChain(IntPtr a, IntPtr b, IntPtr c, IntPtr d);
         [PreserveSig] int CreateSoftwareAdapter(IntPtr module, out IntPtr adapter);
-        // IDXGIFactory1
-        [PreserveSig] int EnumAdapters1(uint index, out IDXGIAdapter1 adapter);
-        [PreserveSig] int IsCurrent();
     }
 
-    [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDXGIAdapter1
+    [ComImport, Guid("2411e7e1-12ac-4ccf-bd14-9798e8534dc0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDXGIAdapter
     {
         // IDXGIObject（与 IDXGIFactory1 完全相同的 4 个，一个都不能省）
         [PreserveSig] int SetPrivateData(ref Guid guid, uint size, IntPtr data);
@@ -78,10 +81,8 @@ internal static class Dxgi
         [PreserveSig] int GetParent(ref Guid guid, out IntPtr parent);
         // IDXGIAdapter
         [PreserveSig] int EnumOutputs(uint index, out IntPtr output);
-        [PreserveSig] int GetDesc(IntPtr desc);
+        [PreserveSig] int GetDesc(out DXGI_ADAPTER_DESC desc);
         [PreserveSig] int CheckInterfaceSupport(ref Guid guid, out long version);
-        // IDXGIAdapter1
-        [PreserveSig] int GetDesc1(out ADAPTER_DESC1 desc);
     }
 
     [DllImport("dxgi.dll", ExactSpelling = true)]
@@ -108,21 +109,21 @@ internal static class Dxgi
 
             for (uint i = 0; ; i++)
             {
-                IDXGIAdapter1 adapter = null;
+                IDXGIAdapter adapter = null;
                 try
                 {
-                    hr = factory.EnumAdapters1(i, out adapter);
+                    hr = factory.EnumAdapters(i, out adapter);
                     if (hr == DXGI_ERROR_NOT_FOUND) break;
                     if (hr != 0 || adapter == null)
                     {
-                        error = "EnumAdapters1 失败 0x" + hr.ToString("X8");
+                        error = "EnumAdapters 失败 0x" + hr.ToString("X8");
                         break;
                     }
 
-                    ADAPTER_DESC1 desc;
-                    if (adapter.GetDesc1(out desc) != 0) continue;
+                    DXGI_ADAPTER_DESC desc;
+                    if (adapter.GetDesc(out desc) != 0) continue;
                     // 软件适配器（Microsoft Basic Render Driver 之类）没有真实专用显存，列出来只会干扰判断
-                    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+                    if (desc.VendorId == VendorMicrosoft) continue;
 
                     list.Add(new DxgiAdapterInfo
                     {

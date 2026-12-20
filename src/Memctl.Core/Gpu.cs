@@ -245,6 +245,14 @@ public sealed class GpuProbe
                 if (aeByLuidMB.TryGetValue(prefix, out double aemb))
                     a.AeUsedMB = aemb;
 
+                // 驱动有时会把同一块卡以不同 LUID 枚举两次（其中一份没有 PDH 实例），
+                // 没有用量的重复项直接跳过，避免界面上同一块卡出现两行
+                if (!a.UsageKnown && sample.Adapters.Exists(x =>
+                        x.CapacityKnown &&
+                        string.Equals(x.Name, a.Name, StringComparison.OrdinalIgnoreCase) &&
+                        x.DedicatedBytes == a.DedicatedBytes))
+                    continue;
+
                 sample.Adapters.Add(a);
             }
         }
@@ -254,6 +262,9 @@ public sealed class GpuProbe
         {
             if (matched.Contains(kv.Key)) continue;
             if (sample.Adapters.Exists(x => string.Equals(x.LuidPrefix, kv.Key, StringComparison.OrdinalIgnoreCase))) continue;
+            // DXGI 能枚举时，没对上的实例通常是软件适配器（Microsoft Basic Render Driver 之类）：
+            // 专用显存占用为 0 的就不再列出来干扰判断
+            if (dxgi != null && kv.Value <= 0) continue;
 
             GpuAdapter a = new GpuAdapter
             {
