@@ -58,7 +58,7 @@ public sealed class GpuSample
 
 /// <summary>
 /// 显存与页文件探针。两层各自独立降级：
-/// 容量只能来自 DXGI（WMI 的 AdapterRAM 是 uint32 封顶，8 GB 卡报 4 GB，实测不可用）；
+/// 容量只能来自 DXGI（WMI 的 AdapterRAM 是 uint32 封顶，8 GB 卡只能报 4 GB，不能用于容量判断）；
 /// 用量来自 PDH 的 GPU Adapter Memory / GPU Process Memory / Paging File 计数器。
 /// 任何一层失败都不抛异常，只把原因写进 Source。
 ///

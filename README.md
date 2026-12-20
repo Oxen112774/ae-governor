@@ -254,7 +254,7 @@ memctl guard --fix    :: 只改能安全回退的两项，改前备份
 
 数据来源与降级：
 
-- **容量只来自 DXGI**（`CreateDXGIFactory1` + `IDXGIAdapter1::GetDesc1`）。WMI 的 `AdapterRAM` 是 uint32 封顶，8 GB 卡只会报 4 GB，实测不可用。
+- **容量只来自 DXGI**（`CreateDXGIFactory1` + `IDXGIAdapter1::GetDesc1`）。WMI 的 `AdapterRAM` 是 uint32 封顶，8 GB 卡只会报 4 GB，不能用于容量判断。
 - **用量来自 PDH 英文计数器**：`\GPU Adapter Memory(*)\Dedicated Usage`、`\Shared Usage`、`\GPU Process Memory(*)\Dedicated Usage`、`\Paging File(*)\% Usage`。适配器用量按 LUID 前缀（`luid_0xHIGH_0xLOW`）对齐到 DXGI 适配器，同一块卡的多个 `phys_N` 实例相加；进程实例名 `pid_<n>_luid_...` 用于汇总 AfterFX 的专用显存。
 - 任意一层失败只降级、不抛异常，`Source` 如实写明「DXGI + 性能计数器 / 仅性能计数器 / 仅 DXGI / 不可用：<原因>」；读不到的轴在界面显示「无法判定（原因）」，**不会用 0 假装读到**。
 - 32 位进程跳过 DXGI（结构体对齐与原生不一致），只用性能计数器。

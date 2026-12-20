@@ -21,11 +21,11 @@ public sealed class DxgiAdapterInfo
 /// 不建设备、不碰渲染——要的只有"这块卡有多少专用显存、LUID 是什么"。
 /// LUID 是把 DXGI 的容量和性能计数器的用量对到同一块卡上的唯一钥匙。
 ///
-/// 本机实测（2026-12-20，Windows 10 22H2 / RTX 3070 8 GB）：
-/// GetDesc1 返回 DedicatedVideoMemory = 8,589,934,592，描述 "NVIDIA GeForce RTX 3070"，
-/// LUID 低位 0xDC33 能在 typeperf 的实例名 luid_0x00000000_0x0000DC33_phys_0 里对上。
-/// WMI 的 AdapterRAM 在 8 GB 卡上报 4.29 GB（uint32 封顶），注册表 qwMemorySize 查不到——
-/// 这两个来源都不能用于容量，别再试了。
+/// 容量只认 DXGI：WMI 的 AdapterRAM 是 uint32 封顶，8 GB 卡最多报 4 GB，不能用于容量判断；
+/// 注册表 qwMemorySize 不是所有驱动都会写，也不能依赖。
+/// LUID 是把 DXGI 的容量和性能计数器的用量对到同一块卡上的唯一钥匙：
+/// PDH 适配器实例名形如 luid_0x00000000_0x0000DC33_phys_0，与 ADAPTER_DESC1.AdapterLuid 的
+/// 低 32 位 / 高 32 位一一对应。
 ///
 /// 虚表槽位顺序：IDXGIObject 的四个方法按 dxgi.h 是 SetPrivateData / SetPrivateDataInterface /
 /// GetPrivateData / GetParent。没用到的方法也要占位，少一个槽位后面全错。

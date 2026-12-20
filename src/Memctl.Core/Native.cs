@@ -332,7 +332,7 @@ public static class Native
     // 计数器名必须用 PdhAddEnglishCounterW 加英文名，中文系统上才认得。
 
     public const uint PDH_FMT_DOUBLE = 0x00000200;
-    /// <summary>字节数会超过 Int32 上限（实测 3.3 GB 已超），必须用 64 位。</summary>
+    /// <summary>字节数会超过 Int32 上限（4 GB 显存就已越界），必须用 64 位。</summary>
     public const uint PDH_FMT_LARGE = 0x00000400;
     public const uint PDH_FMT_NOCAP100 = 0x00008000;
     public const uint PDH_MORE_DATA = 0x800007D2;
