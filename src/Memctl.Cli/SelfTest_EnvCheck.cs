@@ -43,8 +43,17 @@ public static partial class SelfTest
             tempPlan[0].Value == tempSaved.TempOriginal && tempPlan[0].Type == "REG_SZ" &&
             tempPlan[1].Name == "TMP" && tempPlan[1].Known && !tempPlan[1].Exists);
         var legacyTempPlan = memctl.Program.BuildTempRestorePlan(new SavedState { TempOriginal = @"C:\Temp" });
-        Check("旧记录缺失 TMP 时标为未知，不猜默认路径",
-            legacyTempPlan[0].Known && !legacyTempPlan[1].Known);
+        Check("旧记录字符串保留但类型未知时两项都拒绝自动恢复",
+            !legacyTempPlan[0].Known && !legacyTempPlan[1].Known &&
+            legacyTempPlan[0].Value == @"C:\Temp" && legacyTempPlan[0].Type == null);
+        SavedState legacyMigration = new SavedState { TempOriginal = @"C:\Before", TmpOriginal = @"D:\Before" };
+        var currentTemp = new memctl.Program.EnvironmentValueState { Exists = true, Value = @"C:\Before" };
+        var currentTmp = new memctl.Program.EnvironmentValueState { Exists = true, Value = @"D:\Before" };
+        Check("旧 TEMP/TMP 仅在与当前值完全一致时允许迁移",
+            memctl.Program.CanMigrateLegacyTemp(legacyMigration, currentTemp, currentTmp));
+        currentTmp.Value = @"E:\memctl";
+        Check("旧 undo 失败造成值不一致时拒绝覆盖原记录",
+            !memctl.Program.CanMigrateLegacyTemp(legacyMigration, currentTemp, currentTmp));
         var parsedTemp = memctl.Program.ParseEnvironmentValue("TEMP", 0,
             "\r\nHKEY_CURRENT_USER\\Environment\r\n    TEMP    REG_SZ    C:\\Users\\A B\\Temp\r\n");
         var missingTmp = memctl.Program.ParseEnvironmentValue("TMP", 1,
@@ -96,6 +105,52 @@ public static partial class SelfTest
         });
         Check("页文件中断快照会在环境预检提示完成恢复",
             interruptedRollback.Count == 1 && interruptedRollback[0].Actual.Contains("中断"));
+        var failedUndo = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { PagefileBackup = pf, PagefileApplied = true, PagefileRestorePending = true }
+        });
+        Check("页文件 undo 失败或中断即使 Applied=true 也持续告警",
+            failedUndo.Count == 1 && failedUndo[0].Actual.Contains("未确认完成"));
+        var staleLegacyTemp = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { TempApplied = false, TempOriginal = @"C:\Before" }
+        });
+        Check("旧版 Applied=false 的残留原值也不会被静默覆盖",
+            staleLegacyTemp.Count == 1 && staleLegacyTemp[0].Actual.Contains("可能上次 undo 失败"));
+        var emptyLegacyPagefile = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { PagefileApplied = false, PagefileOriginal = "" }
+        });
+        Check("旧页文件空字符串也是原始记录，不等于没有记录",
+            emptyLegacyPagefile.Count == 1 && emptyLegacyPagefile[0].Actual.Contains("旧版"));
+
+        string configRoot = NewSelftestRoot();
+        try
+        {
+            Config staleHolder = new Config { Root = configRoot };
+            staleHolder.SaveOrThrow();
+            Config cliWriter = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            cliWriter.Saved.TempSnapshotComplete = true;
+            cliWriter.Saved.TempOriginal = @"C:\Before";
+            cliWriter.Saved.TempOriginalExists = true;
+            cliWriter.Saved.TempOriginalType = "REG_SZ";
+            cliWriter.SaveOrThrow();
+            staleHolder.Intent = Intent.Render;
+            staleHolder.Save();
+            Config mergedConfig = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            Check("旧托盘对象保存设置时合并并保留 CLI 回退快照",
+                mergedConfig.Intent == Intent.Render && mergedConfig.Saved.TempSnapshotComplete &&
+                mergedConfig.Saved.TempOriginal == @"C:\Before" && mergedConfig.Saved.TempOriginalType == "REG_SZ");
+            Config staleAutoWriter = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            cliWriter.Intent = Intent.Smooth;
+            cliWriter.Save();
+            staleAutoWriter.UpdateSavedState(saved => saved.AutostartApplied = true);
+            Config mergedAuto = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            Check("回退状态单项更新也保留磁盘上的最新意图和快照",
+                mergedAuto.Intent == Intent.Smooth && mergedAuto.Saved.AutostartApplied &&
+                mergedAuto.Saved.TempSnapshotComplete && mergedAuto.Saved.TempOriginal == @"C:\Before");
+        }
+        finally { TryDelete(configRoot); }
 
         var noDir = EnvCheck.JudgeCacheDisk("", "40", 100, 5);
         Check("缓存盘：偏好里没有目录 → 不出项", noDir.Level == GuardLevel.Ok && string.IsNullOrEmpty(noDir.Actual));

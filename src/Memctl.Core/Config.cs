@@ -109,6 +109,7 @@ public sealed class SavedState
     /// <summary>v1.1.1 及更早版本只保存了页文件路径；信息不足，不能据此安全回退。</summary>
     public string PagefileOriginal { get; set; }
     public PagefileBackup PagefileBackup { get; set; }
+    public bool PagefileRestorePending { get; set; }
 }
 
 /// <summary>
@@ -445,21 +446,66 @@ public sealed class Config
         if (!string.IsNullOrWhiteSpace(root)) cfg.Root = root;
         if (invalidExisting)
             Log.Write(cfg.LogPath, "配置文件读取或解析失败，本次使用默认配置且保留原文件：" + probe);
-        else
+        else if (!File.Exists(cfg.ConfigPath))
             cfg.Save();
         return cfg;
     }
 
     public void Save()
     {
-        try { SaveOrThrow(); }
+        try
+        {
+            using FileStream lockStream = AcquireAdjustmentLock();
+            if (File.Exists(ConfigPath))
+            {
+                Config disk = Parse(File.ReadAllText(ConfigPath));
+                if (disk == null) throw new InvalidOperationException("配置文件无法解析，已拒绝覆盖。");
+                Saved = disk.Saved;
+            }
+            SaveOrThrow();
+        }
         catch { }
     }
 
-    /// <summary>系统级修改前先持久化回退快照；保存失败时必须阻止后续修改。</summary>
+    /// <summary>系统级修改前先持久化回退快照；调用方必须持有系统调整锁。</summary>
     public void SaveOrThrow()
     {
         Directory.CreateDirectory(ToolDir);
         AtomicFiles.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
+    }
+
+    public void UpdateSavedState(Action<SavedState> update)
+    {
+        using FileStream lockStream = AcquireAdjustmentLock();
+        Config target = this;
+        if (File.Exists(ConfigPath))
+        {
+            target = Parse(File.ReadAllText(ConfigPath));
+            if (target == null) throw new InvalidOperationException("配置文件无法解析，已拒绝修改回退状态。");
+            target.Root = Root; // 保留本次进程实际使用的 MEMCTL_ROOT / 回退根。
+        }
+        update(target.Saved);
+        target.SaveOrThrow();
+        Saved = target.Saved;
+    }
+
+    private FileStream AcquireAdjustmentLock()
+    {
+        Directory.CreateDirectory(ToolDir);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            try
+            {
+                return new FileStream(Path.Combine(ToolDir, "system-adjustments.lock"),
+                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex)
+            {
+                if (DateTime.UtcNow >= deadline)
+                    throw new TimeoutException("另一个 memctl 正在修改配置或系统设置。", ex);
+                Thread.Sleep(50);
+            }
+        }
     }
 }

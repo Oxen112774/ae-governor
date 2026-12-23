@@ -155,8 +155,10 @@ public sealed class AEPrefs
     public bool Set(string section, string key, string value)
     {
         bool changed = SetCore(section, key, value);
-        if (changed)
-            _pending.Add(new PendingEdit { Section = section, Key = key, Value = value });
+        // 即使用户请求的值与这份旧快照相同，也属于显式意图：磁盘可能已被另一实例改掉。
+        _pending.RemoveAll(x => string.Equals(x.Section, section, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(x.Key, key, StringComparison.OrdinalIgnoreCase));
+        _pending.Add(new PendingEdit { Section = section, Key = key, Value = value });
         return changed;
     }
 

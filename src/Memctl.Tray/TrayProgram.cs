@@ -231,6 +231,7 @@ internal sealed class TrayContext : ApplicationContext
     /// <summary>启动时后台体检；致命项持续存在时后续按冷却再提醒，普通警告不反复弹。</summary>
     private void StartupEnvCheck()
     {
+        if (Interlocked.CompareExchange(ref _envCheckBusy, 1, 0) != 0) return;
         try
         {
             GuardReport rep = Guard.Run(_cfg);
@@ -241,6 +242,7 @@ internal sealed class TrayContext : ApplicationContext
         {
             Log.Write(_cfg.LogPath, "tray 启动环境预检异常：" + ex.Message);
         }
+        finally { Interlocked.Exchange(ref _envCheckBusy, 0); }
     }
 
     private void MaybeRepeatEnvCheck()
@@ -267,7 +269,7 @@ internal sealed class TrayContext : ApplicationContext
             QueueBalloon(startup ? "环境预检 · 致命项" : "环境预检 · 致命项提醒",
                 Clip($"致命 {fatal} · 警告 {warn}。{detail}。打开面板查看处理步骤。", 240), ToolTipIcon.Error);
         }
-        else if (startup && fatal + warn > 0)
+        else if (startup && fatal == 0 && warn > 0)
         {
             string titles = string.Join("、", rep.Items
                 .Where(x => x.Level == GuardLevel.Warn || x.Level == GuardLevel.Fatal)
@@ -686,9 +688,10 @@ internal sealed class TrayContext : ApplicationContext
                 _autoStart.Enabled = true;
                 if (error == null)
                 {
-                    _cfg.Saved.AutostartApplied = !already;
-                    _cfg.Save();
+                    try { _cfg.UpdateSavedState(saved => saved.AutostartApplied = !already); }
+                    catch (Exception ex) { error = "任务已修改，但本地状态保存失败：" + ex.Message; }
                 }
+                _autoStart.Checked = _cfg.Saved.AutostartApplied;
                 _autoStart.Checked = _cfg.Saved.AutostartApplied;
                 if (error != null)
                     MessageBox.Show("修改自启失败：\r\n" + error,

@@ -128,16 +128,15 @@ public static class EnvCheck
         SavedState saved = cfg?.Saved;
         if (saved == null) return items;
 
-        if (saved.TempApplied && !saved.TempSnapshotComplete)
+        bool hasLegacyTemp = !saved.TempSnapshotComplete &&
+                             (saved.TempApplied || saved.TempOriginal != null || saved.TmpOriginal != null);
+        if (hasLegacyTemp)
         {
             bool bothValues = saved.TempOriginal != null && saved.TmpOriginal != null;
             items.Add(Item(GuardLevel.Warn, "TEMP/TMP 回退记录",
-                bothValues
-                    ? "旧版记录只有两个字符串，未保存值是否原本存在及 REG_SZ / REG_EXPAND_SZ 类型"
-                    : "旧版记录缺少 TEMP 或 TMP 原值，无法区分原本不存在与未记录",
-                bothValues
-                    ? "undo 会分别恢复 TEMP 与 TMP，不再把二者混成同一个值；类型暂按 REG_EXPAND_SZ 恢复，请在系统环境变量里复核。"
-                    : "undo 只恢复有明确记录的一项，另一项拒绝猜测并保留回退状态；请在 系统属性 → 环境变量 中人工核对。"));
+                (saved.TempApplied ? "旧版调整仍标记为已应用；" : "旧版记录仍存在，可能上次 undo 失败或已成功后残留；") +
+                (bothValues ? "只有两个字符串，未保存原值存在状态及 REG 类型" : "还缺少 TEMP 或 TMP 原值"),
+                "旧记录类型未知，undo 不再猜测 REG_EXPAND_SZ。请先在 系统属性 → 环境变量 中人工核对；再次 apply 仅在当前值与旧记录完全一致时迁移快照，否则拒绝并保留线索。"));
         }
 
         if (saved.PagefileBackup != null && !saved.PagefileBackup.IsValid())
@@ -145,10 +144,15 @@ public static class EnvCheck
             items.Add(Item(GuardLevel.Warn, "页文件回退记录", "快照缺少自动管理开关或固定项内容",
                 "不要继续 apply，也不要删除配置记录；请在 系统属性 → 虚拟内存 中人工核对。"));
         }
-        else if (saved.PagefileApplied && saved.PagefileBackup == null)
+        else if (saved.PagefileRestorePending && saved.PagefileBackup != null)
+        {
+            items.Add(Item(GuardLevel.Warn, "页文件回退记录", "上次 undo 已开始但未确认完成，系统可能只恢复了一部分固定项",
+                "不要再次 apply。重试 memctl undo --pagefile；快照会保留到完整恢复成功为止。"));
+        }
+        else if ((saved.PagefileApplied || saved.PagefileOriginal != null) && saved.PagefileBackup == null)
         {
             items.Add(Item(GuardLevel.Warn, "页文件回退记录", "旧版只有路径记录，缺少自动管理开关、全部固定项与大小",
-                "无法安全自动撤销。工具不会再删除全部页文件或擅自切回自动管理；请按修改前的记录人工恢复。"));
+                "无法安全自动撤销，也不会再次 apply 覆盖线索。工具不会删除全部页文件或擅自切回自动管理；请按修改前的记录人工恢复。"));
         }
         else if (!saved.PagefileApplied && saved.PagefileBackup != null)
         {

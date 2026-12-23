@@ -141,6 +141,23 @@ public static partial class SelfTest
                 merged.Get("Concurrent Frame Rendering", "First") == "1" &&
                 merged.Get("Concurrent Frame Rendering", "Second") == "2");
 
+            string noOpPath = Path.Combine(reliabilityRoot, "NoOp Prefs.txt");
+            File.WriteAllText(noOpPath, "[\"Concurrent Frame Rendering\"]\r\n\t\"Mfr\" = \"4\"\r\n\t\"Reserve\" = \"20\"\r\n");
+            AEPrefs changedFirst = new AEPrefs { FilePath = noOpPath };
+            AEPrefs explicitNoOp = new AEPrefs { FilePath = noOpPath };
+            changedFirst.Load();
+            explicitNoOp.Load();
+            changedFirst.Set("Concurrent Frame Rendering", "Mfr", "\"6\"");
+            changedFirst.Commit();
+            explicitNoOp.Set("Concurrent Frame Rendering", "Mfr", "\"4\"");
+            explicitNoOp.Set("Concurrent Frame Rendering", "Reserve", "\"30\"");
+            explicitNoOp.Commit();
+            AEPrefs noOpMerged = new AEPrefs { FilePath = noOpPath };
+            noOpMerged.Load();
+            Check("旧快照里的 no-op 显式设置也进入锁内重放",
+                noOpMerged.Get("Concurrent Frame Rendering", "Mfr") == "4" &&
+                noOpMerged.Get("Concurrent Frame Rendering", "Reserve") == "30");
+
             string concurrentPath = Path.Combine(reliabilityRoot, "Concurrent Prefs.txt");
             File.WriteAllText(concurrentPath, "[\"Concurrent Frame Rendering\"]\r\n");
             List<AEPrefs> writers = new List<AEPrefs>();
@@ -238,6 +255,19 @@ public static partial class SelfTest
             Guard.ClassifyExit(st, false, null, 0) == ExitVerdict.Clean);
         Check("非零退出码优先于偏好时间戳且只判疑似异常",
             Guard.ClassifyExit(st, false, st.LastSeenUtc.AddMinutes(1), unchecked((int)0xC0000005)) == ExitVerdict.Suspect);
+        GuardState sessionState = new GuardState
+        {
+            Pid = 4243,
+            LastSeenUtc = st.LastSeenUtc,
+            ExitCode = 0,
+            SessionHadAbnormalExit = true
+        };
+        Check("较早进程异常不会被最后进程退出码 0 改写为正常",
+            Guard.ClassifyExit(sessionState, false, null) == ExitVerdict.Suspect);
+        sessionState.SessionHadAbnormalExit = false;
+        sessionState.SessionHadUncertainExit = true;
+        Check("较早进程证据不足时整次会话不确认正常",
+            Guard.ClassifyExit(sessionState, false, null) == ExitVerdict.Uncertain);
 
         DateTime alertStart = DateTime.UtcNow;
         GuardAlertTracker alerts = new GuardAlertTracker();
@@ -256,6 +286,17 @@ public static partial class SelfTest
             {
                 new GuardItem { Level = GuardLevel.Warn, Title = "普通警告" }
             }, alertStart.AddMinutes(33)));
+        GuardAlertTracker stableAlerts = new GuardAlertTracker();
+        GuardItem changing = new GuardItem { Level = GuardLevel.Fatal, Title = "压缩磁盘缓存", Actual = "命中 1 处" };
+        GuardItem secondFatal = new GuardItem { Level = GuardLevel.Fatal, Title = "旧版 Intel OpenCL", Actual = "坏版本" };
+        bool stableFirst = stableAlerts.ShouldAlert(new[] { changing }, alertStart);
+        changing.Actual = "命中 2 处，路径变化";
+        bool textChanged = stableAlerts.ShouldAlert(new[] { changing }, alertStart.AddMinutes(10));
+        bool added = stableAlerts.ShouldAlert(new[] { changing, secondFatal }, alertStart.AddMinutes(20));
+        bool oneResolved = stableAlerts.ShouldAlert(new[] { secondFatal }, alertStart.AddMinutes(30));
+        Check("致命实测文本变化和部分修复都不绕过各项 30 分钟冷却",
+            stableFirst && !textChanged && added && !oneResolved &&
+            stableAlerts.ShouldAlert(new[] { secondFatal }, alertStart.AddMinutes(50)));
 
         Check("自动保存间隔风险判定",
             Guard.IsAutoSaveRisky(0) && Guard.IsAutoSaveRisky(30) && !Guard.IsAutoSaveRisky(10));
@@ -476,6 +517,28 @@ public static partial class SelfTest
         Check("父进程退出后继承管道的子进程也不造成无限等待",
             orphanPipe.TimedOut && orphanPipe.ExitCode == -1 && orphanWatch.Elapsed.TotalSeconds < 12,
             $"退出码 {orphanPipe.ExitCode} · {orphanWatch.Elapsed.TotalSeconds:F1} 秒");
+
+        Check("空原生句柄不产生伪造的退出码 0",
+            !Native.TryGetExitedProcessCode(IntPtr.Zero, out int emptyCode, out bool emptyRunning) &&
+            emptyCode == 0 && !emptyRunning);
+
+        if (OperatingSystem.IsWindows())
+        {
+            using Process probe = Process.Start(new ProcessStartInfo("powershell.exe",
+                "-NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds 800; exit 42\"")
+            { UseShellExecute = false });
+            IntPtr held = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION | Native.SYNCHRONIZE,
+                false, probe.Id);
+            bool exited = probe.WaitForExit(10000);
+            bool read = Native.TryGetExitedProcessCode(held, out int actualExit, out bool stillRunning);
+            if (held != IntPtr.Zero) Native.CloseHandle(held);
+            Check("存活时持有的原生句柄在退出后读回真实非零退出码",
+                exited && read && actualExit == 42 && !stillRunning, $"退出码 {actualExit}");
+        }
+        else
+        {
+            Check("原生句柄退出码集成用例仅 Windows 执行", true, "当前平台跳过");
+        }
 
         string root = NewSelftestRoot();
         string outside = NewSelftestRoot();

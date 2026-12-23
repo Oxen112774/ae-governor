@@ -185,6 +185,24 @@ public static partial class SelfTest
                 Check("缺少退出码时不因 AE 进程消失就断言异常退出",
                     exitWhileOtherRuns.Count(x => x.Kind == HealthEventKind.AbnormalExit) == 0 &&
                     exitWhileOtherRuns.Count(x => x.Kind == HealthEventKind.CleanExit) == 0);
+
+                AeHealthWatcher multi = new AeHealthWatcher(identityCfg, packIncident: false);
+                multi.Feed(aeRunning);
+                Outcome oneAe = new Outcome
+                {
+                    Phase = Phase.Rendering,
+                    Sample = new Sample
+                    {
+                        Ae = aeRunning.Sample.Ae,
+                        AfterFX = new AeSignals { Exists = true, Name = "AfterFX", ProcessCount = 1 },
+                        Procs = new List<ProcEntry> { new ProcEntry { Pid = 4243, Name = "AfterFX" } }
+                    }
+                };
+                List<HealthEvent> firstGone = multi.Feed(oneAe);
+                List<HealthEvent> allGone = multi.Feed(onlyOther);
+                Check("一个 AfterFX 先消失时保留未知结论，最后进程不伪造 Clean",
+                    firstGone.Exists(x => x.Kind == HealthEventKind.ExitUncertain) &&
+                    !allGone.Exists(x => x.Kind == HealthEventKind.CleanExit));
             }
             finally { TryDelete(identityRoot); }
 

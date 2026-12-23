@@ -106,6 +106,8 @@ public sealed class GuardState
     public int? ExitCode { get; set; }
     public DateTime? ExitTimeUtc { get; set; }
     public string ExitEvidence { get; set; }
+    public bool SessionHadAbnormalExit { get; set; }
+    public bool SessionHadUncertainExit { get; set; }
 }
 
 /// <summary>
@@ -143,36 +145,31 @@ public sealed class HungWatcher
     }
 }
 
-/// <summary>致命体检项首次立即提示；同一组问题持续存在时按冷却提醒，消失后复位。</summary>
+/// <summary>致命体检项首次立即提示；每个标题独立冷却，实测文本变化不重置计时，消失后移除。</summary>
 public sealed class GuardAlertTracker
 {
     public const double RepeatMinutes = 30;
     private readonly object _gate = new();
-    private string _signature;
-    private DateTime _lastAlertUtc = DateTime.MinValue;
+    private readonly Dictionary<string, DateTime> _lastAlerts = new(StringComparer.OrdinalIgnoreCase);
 
     public bool ShouldAlert(IEnumerable<GuardItem> items, DateTime utcNow, double repeatMinutes = RepeatMinutes)
     {
-        List<GuardItem> fatal = items?.Where(x => x != null && x.Level == GuardLevel.Fatal)
-            .OrderBy(x => x.Title).ThenBy(x => x.Actual).ToList() ?? new List<GuardItem>();
-        string signature = string.Join("\u001f", fatal.Select(x => x.Title + "\u001e" + x.Actual));
+        List<string> current = items?.Where(x => x != null && x.Level == GuardLevel.Fatal && !string.IsNullOrWhiteSpace(x.Title))
+            .Select(x => x.Title).Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? new List<string>();
         lock (_gate)
         {
-            if (fatal.Count == 0)
+            foreach (string old in _lastAlerts.Keys.Where(key => !current.Contains(key, StringComparer.OrdinalIgnoreCase)).ToList())
+                _lastAlerts.Remove(old);
+
+            bool alert = false;
+            foreach (string title in current)
             {
-                _signature = null;
-                _lastAlertUtc = DateTime.MinValue;
-                return false;
+                if (_lastAlerts.TryGetValue(title, out DateTime last) &&
+                    (utcNow - last).TotalMinutes < Math.Max(0, repeatMinutes)) continue;
+                _lastAlerts[title] = utcNow;
+                alert = true;
             }
-            if (signature != _signature)
-            {
-                _signature = signature;
-                _lastAlertUtc = utcNow;
-                return true;
-            }
-            if ((utcNow - _lastAlertUtc).TotalMinutes < Math.Max(0, repeatMinutes)) return false;
-            _lastAlertUtc = utcNow;
-            return true;
+            return alert;
         }
     }
 }
@@ -346,8 +343,11 @@ public static class Guard
     {
         if (aeRunning) return ExitVerdict.Running;
         if (last == null || last.Pid <= 0) return ExitVerdict.NoHistory;
+        if (last.SessionHadAbnormalExit) return ExitVerdict.Suspect;
         int? evidence = exitCode ?? last.ExitCode;
-        if (evidence.HasValue) return evidence.Value == 0 ? ExitVerdict.Clean : ExitVerdict.Suspect;
+        if (evidence.HasValue && evidence.Value != 0) return ExitVerdict.Suspect;
+        if (last.SessionHadUncertainExit) return ExitVerdict.Uncertain;
+        if (evidence.HasValue) return ExitVerdict.Clean;
         if (last.Graceful) return ExitVerdict.Clean;
         return ExitVerdict.Uncertain;
     }
@@ -803,7 +803,13 @@ public static class Guard
             return;
         }
 
-        string exit = st.ExitCode.HasValue ? " · 退出码 " + FormatExitCode(st.ExitCode.Value) : "";
+        string exit = st.ExitCode.HasValue ? " · 最后进程退出码 " + FormatExitCode(st.ExitCode.Value) : "";
+        if (st.SessionHadAbnormalExit)
+        {
+            Add(rep, GuardLevel.Warn, "上次退出", state + exit + " · 本次会话较早有 AfterFX 进程非零退出",
+                "整次会话仍判为疑似异常，不因最后一个进程退出码为 0 而覆盖。结合较早生成的取证包、事件查看器与崩溃日志排查。");
+            return;
+        }
         Add(rep, GuardLevel.Warn, "上次退出", state + exit + " · 非零进程退出码",
             "上次疑似异常退出；非零退出码也可能来自外部结束进程，需结合事件查看器与崩溃日志确认。先处理上面的致命项，再对照崩溃前时间点排查。");
     }
