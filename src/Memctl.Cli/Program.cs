@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using memctl.Core;
 using memctl.Probe;
 using memctl.Report;
@@ -988,21 +989,69 @@ internal static class Program
 
     // ── TEMP 重定向 ────────────────────────────────────────────────
 
+    internal sealed class EnvironmentValueState
+    {
+        public string Name;
+        public bool Known;
+        public bool Exists;
+        public string Value;
+        public string Type;
+    }
+
     private static void ApplyTemp()
     {
         Directory.CreateDirectory(_cfg.TempDir);
-        string curTemp = RegQuery("TEMP");
-        _cfg.Saved.TempOriginal ??= curTemp;
-        _cfg.Saved.TmpOriginal ??= RegQuery("TMP");
+        if (!_cfg.Saved.TempSnapshotComplete && !_cfg.Saved.TempApplied)
+        {
+            EnvironmentValueState curTemp = RegQuery("TEMP");
+            EnvironmentValueState curTmp = RegQuery("TMP");
+            _cfg.Saved.TempOriginal = curTemp.Value;
+            _cfg.Saved.TmpOriginal = curTmp.Value;
+            _cfg.Saved.TempOriginalExists = curTemp.Exists;
+            _cfg.Saved.TmpOriginalExists = curTmp.Exists;
+            _cfg.Saved.TempOriginalType = curTemp.Type;
+            _cfg.Saved.TmpOriginalType = curTmp.Type;
+            _cfg.Saved.TempSnapshotComplete = true;
+        }
+        else if (!_cfg.Saved.TempSnapshotComplete)
+        {
+            Console.WriteLine("  [注意] 沿用旧版回退记录，不用当前 TEMP/TMP 覆盖原始线索；环境预检会列出缺失信息。");
+        }
         _cfg.Saved.TempApplied = true;
-        _cfg.Save();
+        _cfg.SaveOrThrow();
 
         bool ok = RegSet("TEMP", _cfg.TempDir) & RegSet("TMP", _cfg.TempDir);
         Broadcast();
         Console.WriteLine(ok
             ? $"  [完成] TEMP/TMP → {_cfg.TempDir}（新开的程序生效）"
-            : "  [失败] 需要管理员权限");
-        Console.WriteLine($"         原值已记录：{curTemp}");
+            : "  [失败] 至少一项注册表写入失败；可用 memctl undo --temp 按快照恢复");
+        List<EnvironmentValueState> originals = BuildTempRestorePlan(_cfg.Saved);
+        Console.WriteLine($"         原 TEMP：{Describe(originals[0])}");
+        Console.WriteLine($"         原 TMP ：{Describe(originals[1])}");
+    }
+
+    internal static List<EnvironmentValueState> BuildTempRestorePlan(SavedState saved)
+    {
+        bool complete = saved.TempSnapshotComplete;
+        return new List<EnvironmentValueState>
+        {
+            new EnvironmentValueState
+            {
+                Name = "TEMP",
+                Known = complete || saved.TempOriginal != null,
+                Exists = complete ? saved.TempOriginalExists : saved.TempOriginal != null,
+                Value = saved.TempOriginal,
+                Type = complete ? saved.TempOriginalType : "REG_EXPAND_SZ"
+            },
+            new EnvironmentValueState
+            {
+                Name = "TMP",
+                Known = complete || saved.TmpOriginal != null,
+                Exists = complete ? saved.TmpOriginalExists : saved.TmpOriginal != null,
+                Value = saved.TmpOriginal,
+                Type = complete ? saved.TmpOriginalType : "REG_EXPAND_SZ"
+            }
+        };
     }
 
     private static void UndoTemp()
@@ -1012,33 +1061,110 @@ internal static class Program
             Console.WriteLine("  [跳过] 未记录到 TEMP 改动");
             return;
         }
-        string t = string.IsNullOrEmpty(_cfg.Saved.TempOriginal)
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local", "Temp")
-            : _cfg.Saved.TempOriginal;
-        RegSet("TEMP", t);
-        RegSet("TMP", t);
+
+        bool allOk = true;
+        bool legacy = !_cfg.Saved.TempSnapshotComplete;
+        foreach (EnvironmentValueState item in BuildTempRestorePlan(_cfg.Saved))
+        {
+            try
+            {
+                if (!item.Known)
+                {
+                    allOk = false;
+                    Console.WriteLine($"  [无法判定] 旧记录没有保存 {item.Name} 原值，不会猜测或删除；请在 系统属性 → 环境变量 中人工核对。");
+                    continue;
+                }
+
+                bool ok;
+                if (item.Exists)
+                {
+                    ok = RegSet(item.Name, item.Value ?? "", item.Type);
+                }
+                else
+                {
+                    EnvironmentValueState current = RegQuery(item.Name);
+                    ok = !current.Exists || RegDelete(item.Name);
+                }
+                allOk &= ok;
+                Console.WriteLine(ok
+                    ? $"  [还原] {item.Name} → {(item.Exists ? item.Value : "原本不存在，已删除当前值")}"
+                    : $"  [失败] {item.Name} 注册表恢复失败");
+            }
+            catch (Exception ex)
+            {
+                allOk = false;
+                Console.WriteLine($"  [失败] {item.Name}：{ex.Message}");
+            }
+        }
         Broadcast();
-        _cfg.Saved.TempApplied = false;
-        _cfg.Save();
-        Console.WriteLine($"  [还原] TEMP/TMP → {t}");
+        if (allOk)
+        {
+            _cfg.Saved.TempApplied = false;
+            _cfg.Saved.TempSnapshotComplete = false;
+            _cfg.SaveOrThrow();
+            if (legacy)
+                Console.WriteLine("         旧版记录未保存注册表类型，本次按 REG_EXPAND_SZ 恢复；请复核原类型是否一致。");
+        }
+        else
+        {
+            Console.WriteLine("  [未完成] 回退记录仍保留；解决上述项后再执行 memctl undo --temp。");
+        }
     }
 
-    private static string RegQuery(string name)
+    private static string Describe(EnvironmentValueState value)
+    {
+        if (!value.Known) return "未记录（需人工核对）";
+        return value.Exists ? $"{value.Value}（{value.Type}）" : "不存在";
+    }
+
+    private static EnvironmentValueState RegQuery(string name)
     {
         var r = Run("reg.exe", $"query \"HKCU\\Environment\" /v {name}");
-        foreach (string line in r.output.Split('\n'))
+        return ParseEnvironmentValue(name, r.code, r.output);
+    }
+
+    internal static EnvironmentValueState ParseEnvironmentValue(string name, int exitCode, string output)
+    {
+        EnvironmentValueState state = new EnvironmentValueState { Name = name };
+        if (exitCode != 0)
+        {
+            bool missing = output.IndexOf("unable to find", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           output.IndexOf("cannot find", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           output.Contains("找不到") || output.Contains("没有找到");
+            if (!missing) throw new InvalidOperationException($"读取 {name} 失败，未修改环境变量：{output.Trim()}");
+            state.Known = true;
+            return state;
+        }
+
+        foreach (string line in output.Split('\n'))
         {
             string s = line.Trim();
             if (!s.StartsWith(name, StringComparison.OrdinalIgnoreCase)) continue;
-            string[] parts = s.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 3) return parts[^1];
+            string rest = s[name.Length..].Trim();
+            int typeEnd = rest.IndexOfAny(new[] { ' ', '\t' });
+            string type = typeEnd < 0 ? rest : rest[..typeEnd];
+            if (!type.StartsWith("REG_", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.Equals(type, "REG_SZ", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(type, "REG_EXPAND_SZ", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"{name} 的类型 {type} 不在可安全回退范围内，未修改。");
+            state.Known = true;
+            state.Exists = true;
+            state.Type = type;
+            state.Value = typeEnd < 0 ? "" : rest[(typeEnd + 1)..].Trim();
+            return state;
         }
-        return null;
+        throw new InvalidOperationException($"reg.exe 输出了无法识别的 {name} 记录，未修改环境变量。");
     }
 
-    private static bool RegSet(string name, string value)
+    private static bool RegSet(string name, string value, string type = "REG_EXPAND_SZ")
     {
-        var r = Run("reg.exe", $"add \"HKCU\\Environment\" /v {name} /t REG_EXPAND_SZ /d \"{value}\" /f");
+        var r = Run("reg.exe", $"add \"HKCU\\Environment\" /v {name} /t {type} /d \"{value}\" /f");
+        return r.code == 0;
+    }
+
+    private static bool RegDelete(string name)
+    {
+        var r = Run("reg.exe", $"delete \"HKCU\\Environment\" /v {name} /f");
         return r.code == 0;
     }
 
@@ -1114,20 +1240,41 @@ internal static class Program
 
     private static void ApplyPagefile()
     {
+        if (_cfg.Saved.PagefileApplied && _cfg.Saved.PagefileBackup == null)
+        {
+            Console.WriteLine("  [拒绝] 旧版页文件回退记录不完整，不能再次修改并覆盖线索。请先在 系统属性 → 虚拟内存 中核对，或按环境预检提示处理。");
+            return;
+        }
+
+        PagefileBackup backup = _cfg.Saved.PagefileBackup;
+        if (backup != null && !backup.IsValid())
+        {
+            Console.WriteLine("  [拒绝] 页文件回退快照损坏，未修改系统。请保留配置文件并人工核对虚拟内存设置。");
+            return;
+        }
+        if (backup == null)
+        {
+            backup = CapturePagefile();
+            if (backup == null)
+            {
+                Console.WriteLine("  [拒绝] 没能取得完整页文件快照，未修改系统。需要管理员权限并可用 CIM/WMI。");
+                return;
+            }
+            _cfg.Saved.PagefileBackup = backup;
+            _cfg.Saved.PagefileOriginal = null;
+            _cfg.SaveOrThrow();
+        }
+
         string vol = PickPagefileVolume();
         if (vol == null)
         {
-            Console.WriteLine("  [失败] 找不到可用空间足够的 NTFS 盘");
+            Console.WriteLine("  [失败] 找不到可用空间足够的 NTFS 盘；原始快照仍保留。");
             return;
         }
 
         Snapshot s = Snapshot.Sample();
         long size = Math.Max(32768, (long)Math.Ceiling(s.CommitUsedGB / 1024) * 1024 + 8192);
         string path = vol + @"\pagefile.sys";
-
-        _cfg.Saved.PagefileOriginal ??= string.Join(";", AEPrefs.FindPagefiles());
-        _cfg.Saved.PagefileApplied = true;
-        _cfg.Save();
 
         string script = $@"
 $ErrorActionPreference = 'Stop'
@@ -1140,32 +1287,111 @@ else {{ New-CimInstance -ClassName Win32_PageFileSetting -Property @{{Name=$name
 Write-Output 'OK'
 ";
         var r = RunPowerShell(script);
-        if (r.output.Contains("OK"))
+        if (r.code == 0 && r.output.Contains("OK"))
         {
+            _cfg.Saved.PagefileApplied = true;
+            _cfg.SaveOrThrow();
             Console.WriteLine($"  [完成] 页文件 → {path}  固定 {size / 1024} GB，下次重启生效。");
-            Console.WriteLine("         固定大小可避免边剪边扩造成的停顿。");
+            Console.WriteLine("         原始自动管理开关与全部固定项已快照；undo 将逐项恢复。");
         }
         else
         {
             Console.WriteLine("  [失败] " + r.output.Trim());
+            Console.WriteLine("         配置可能已部分改变，原始快照已保留；执行 memctl undo --pagefile 可恢复。");
         }
     }
 
-    private static void UndoPagefile()
+    private static PagefileBackup CapturePagefile()
     {
-        string script = @"
+        const string script = @"
 $ErrorActionPreference = 'Stop'
-Get-CimInstance Win32_PageFileSetting | Remove-CimInstance
-$cs = Get-CimInstance Win32_ComputerSystem
-$cs | Set-CimInstance -Property @{AutomaticManagedPagefile=$true} | Out-Null
-Write-Output 'OK'
+$snapshot = [ordered]@{
+    AutomaticManaged = [bool](Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile
+    Settings = @(
+        Get-CimInstance Win32_PageFileSetting | ForEach-Object {
+            [ordered]@{ Name = [string]$_.Name; InitialSize = [uint32]$_.InitialSize; MaximumSize = [uint32]$_.MaximumSize }
+        }
+    )
+}
+Write-Output ('MEMCTL-SNAPSHOT:' + (ConvertTo-Json -InputObject $snapshot -Compress -Depth 4))
 ";
         var r = RunPowerShell(script);
-        _cfg.Saved.PagefileApplied = false;
-        _cfg.Save();
-        Console.WriteLine(r.output.Contains("OK")
-            ? "  [还原] 页文件交回 Windows 自动管理，重启后完全恢复。"
-            : "  [失败] " + r.output.Trim());
+        return ParsePagefileBackup(r.output);
+    }
+
+    internal static PagefileBackup ParsePagefileBackup(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output)) return null;
+        string[] lines = output.Split('\n');
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            string line = lines[i].Trim();
+            const string marker = "MEMCTL-SNAPSHOT:";
+            if (!line.StartsWith(marker, StringComparison.Ordinal)) continue;
+            try
+            {
+                PagefileBackup backup = JsonSerializer.Deserialize<PagefileBackup>(line[marker.Length..],
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                return backup != null && backup.IsValid() ? backup : null;
+            }
+            catch { return null; }
+        }
+        return null;
+    }
+
+    internal static string BuildPagefileRestoreScript(PagefileBackup backup)
+    {
+        if (backup == null || !backup.IsValid())
+            throw new InvalidOperationException("页文件回退快照不完整，已拒绝恢复。");
+
+        StringBuilder script = new StringBuilder();
+        script.AppendLine("$ErrorActionPreference = 'Stop'");
+        script.AppendLine("$cs = Get-CimInstance Win32_ComputerSystem");
+        script.AppendLine("$cs | Set-CimInstance -Property @{AutomaticManagedPagefile=$false} | Out-Null");
+        script.AppendLine("Get-CimInstance Win32_PageFileSetting | Remove-CimInstance");
+        foreach (PagefileSettingBackup setting in backup.Settings)
+        {
+            script.AppendLine("New-CimInstance -ClassName Win32_PageFileSetting -Property @{Name=" +
+                              PsLiteral(setting.Name) + ";InitialSize=" + setting.InitialSize +
+                              ";MaximumSize=" + setting.MaximumSize + "} | Out-Null");
+        }
+        script.AppendLine("$cs | Set-CimInstance -Property @{AutomaticManagedPagefile=$" +
+                          (backup.AutomaticManaged.Value ? "true" : "false") + "} | Out-Null");
+        script.AppendLine("Write-Output 'OK'");
+        return script.ToString();
+    }
+
+    private static string PsLiteral(string value) => "'" + (value ?? "").Replace("'", "''") + "'";
+
+    private static void UndoPagefile()
+    {
+        PagefileBackup backup = _cfg.Saved.PagefileBackup;
+        if (backup == null || !backup.IsValid())
+        {
+            if (!_cfg.Saved.PagefileApplied && string.IsNullOrEmpty(_cfg.Saved.PagefileOriginal))
+            {
+                Console.WriteLine("  [跳过] 未记录到页文件改动");
+                return;
+            }
+            Console.WriteLine("  [拒绝] 旧版只记录了页文件路径，缺少自动管理开关、固定项及大小，不能安全自动撤销。");
+            Console.WriteLine("         工具不会删除全部页文件或擅自切回自动管理。请在 系统属性 → 高级 → 性能设置 → 高级 → 虚拟内存 中按修改前的记录人工恢复。");
+            return;
+        }
+
+        var r = RunPowerShell(BuildPagefileRestoreScript(backup));
+        if (r.code == 0 && r.output.Contains("OK"))
+        {
+            _cfg.Saved.PagefileApplied = false;
+            _cfg.Saved.PagefileBackup = null;
+            _cfg.Saved.PagefileOriginal = null;
+            _cfg.SaveOrThrow();
+            Console.WriteLine("  [还原] 已恢复快照中的自动管理开关与全部固定页文件项，重启后完全生效。");
+        }
+        else
+        {
+            Console.WriteLine("  [失败] " + r.output.Trim());
+            Console.WriteLine("         快照仍保留，状态仍标记为未完全恢复；解决权限/CIM 问题后重试。");
+        }
     }
 
     // ── 自启 ──────────────────────────────────────────────────────

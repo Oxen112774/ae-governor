@@ -284,6 +284,9 @@ public static class BlackBox
                           " · 私有 " + last.PrivateMB.ToString("F0", Inv) + " MB" +
                           " · 常驻 " + last.WorkingSetMB.ToString("F0", Inv) + " MB" +
                           " · 最后观察 " + last.LastSeenUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", Inv));
+            if (!string.IsNullOrWhiteSpace(last.ExitEvidence))
+                sb.AppendLine("退出证据    " + last.ExitEvidence +
+                    (last.ExitTimeUtc.HasValue ? " · 退出时间 " + last.ExitTimeUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", Inv) : ""));
         }
         else
         {

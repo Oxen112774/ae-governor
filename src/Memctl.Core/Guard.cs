@@ -89,7 +89,8 @@ public enum ExitVerdict
     NoHistory,
     Running,
     Clean,
-    Suspect
+    Suspect,
+    Uncertain
 }
 
 /// <summary>上次观测到的 AE 进程状态。字段全是可序列化的简单值，方便自检做往返。</summary>
@@ -101,6 +102,10 @@ public sealed class GuardState
     public double WorkingSetMB { get; set; }
     public DateTime LastSeenUtc { get; set; }
     public bool Graceful { get; set; }
+    public DateTime? ProcessStartUtc { get; set; }
+    public int? ExitCode { get; set; }
+    public DateTime? ExitTimeUtc { get; set; }
+    public string ExitEvidence { get; set; }
 }
 
 /// <summary>
@@ -135,6 +140,40 @@ public sealed class HungWatcher
         if (_count < _threshold || _alerted) return false;
         _alerted = true;
         return true;
+    }
+}
+
+/// <summary>致命体检项首次立即提示；同一组问题持续存在时按冷却提醒，消失后复位。</summary>
+public sealed class GuardAlertTracker
+{
+    public const double RepeatMinutes = 30;
+    private readonly object _gate = new();
+    private string _signature;
+    private DateTime _lastAlertUtc = DateTime.MinValue;
+
+    public bool ShouldAlert(IEnumerable<GuardItem> items, DateTime utcNow, double repeatMinutes = RepeatMinutes)
+    {
+        List<GuardItem> fatal = items?.Where(x => x != null && x.Level == GuardLevel.Fatal)
+            .OrderBy(x => x.Title).ThenBy(x => x.Actual).ToList() ?? new List<GuardItem>();
+        string signature = string.Join("\u001f", fatal.Select(x => x.Title + "\u001e" + x.Actual));
+        lock (_gate)
+        {
+            if (fatal.Count == 0)
+            {
+                _signature = null;
+                _lastAlertUtc = DateTime.MinValue;
+                return false;
+            }
+            if (signature != _signature)
+            {
+                _signature = signature;
+                _lastAlertUtc = utcNow;
+                return true;
+            }
+            if ((utcNow - _lastAlertUtc).TotalMinutes < Math.Max(0, repeatMinutes)) return false;
+            _lastAlertUtc = utcNow;
+            return true;
+        }
     }
 }
 
@@ -298,18 +337,22 @@ public static class Guard
     }
 
     /// <summary>
-    /// 判断上次是否正常退出。AE 正常退出会把整份偏好回写，所以"偏好文件写入时间晚于
-    /// 我们最后一次看到进程活着的时间"是外部唯一可靠的收尾痕迹。
-    /// 拿不到这个痕迹时只能报"疑似异常退出"，不假设它就是崩溃。
+    /// 判断上次是否正常退出。进程退出码是直接的进程证据：0 判正常，非 0 只判疑似异常。
+    /// 偏好文件可能在 AE 运行期间被本工具或 AE 自己写入，时间戳不能证明进程如何退出；
+    /// 没有退出码时返回 Uncertain，把时间戳留给报告作线索而不是结论。
     /// </summary>
-    public static ExitVerdict ClassifyExit(GuardState last, bool aeRunning, DateTime? prefsWrittenUtc)
+    public static ExitVerdict ClassifyExit(GuardState last, bool aeRunning, DateTime? prefsWrittenUtc,
+        int? exitCode = null)
     {
         if (aeRunning) return ExitVerdict.Running;
         if (last == null || last.Pid <= 0) return ExitVerdict.NoHistory;
+        int? evidence = exitCode ?? last.ExitCode;
+        if (evidence.HasValue) return evidence.Value == 0 ? ExitVerdict.Clean : ExitVerdict.Suspect;
         if (last.Graceful) return ExitVerdict.Clean;
-        if (prefsWrittenUtc.HasValue && prefsWrittenUtc.Value > last.LastSeenUtc) return ExitVerdict.Clean;
-        return ExitVerdict.Suspect;
+        return ExitVerdict.Uncertain;
     }
+
+    public static string FormatExitCode(int code) => $"{code}（0x{unchecked((uint)code):X8}）";
 
     // ── 体检 ──────────────────────────────────────────────────────
 
@@ -706,7 +749,7 @@ public static class Guard
     {
         GuardState st = ReadState(cfg);
         DateTime? prefsWrite = UtcLastWrite(rep.PrefsPath);
-        ExitVerdict verdict = ClassifyExit(st, rep.AeRunning, prefsWrite);
+        ExitVerdict verdict = ClassifyExit(st, rep.AeRunning, prefsWrite, st?.ExitCode);
 
         if (verdict == ExitVerdict.Running)
         {
@@ -725,7 +768,7 @@ public static class Guard
             }
             Add(rep, GuardLevel.Info, "上次退出",
                 $"AE 正在运行（PID {pid}{mem}），本次已记录为观测中",
-                "退出后再跑一次 guard，就能判断这次是正常收尾还是异常退出。");
+                "保持 watch / daemon / 托盘运行，退出时才能通过已持有的进程句柄读取退出码；单次 guard 无法保留句柄到下次运行。");
             return;
         }
 
@@ -733,7 +776,7 @@ public static class Guard
         {
             Add(rep, GuardLevel.Info, "上次退出",
                 "没有历史记录（状态文件 " + cfg.GuardStatePath + " 不存在或为空）",
-                "托盘常驻、或者开着 AE 跑一次 guard，都会建立基线；有了基线才能判断下次退出是否正常。");
+                "在 AE 运行期间启动 watch / daemon / 托盘建立观测并持有进程句柄；单次 guard 只能记录状态，不能取得之后的退出码。");
             return;
         }
 
@@ -743,13 +786,26 @@ public static class Guard
 
         if (verdict == ExitVerdict.Clean)
         {
-            Add(rep, GuardLevel.Ok, "上次退出", state + " · 偏好文件在其后被回写过，判为正常收尾",
-                "无需处理。");
+            string evidence = st.ExitCode.HasValue
+                ? "进程退出码 " + FormatExitCode(st.ExitCode.Value)
+                : "已有明确正常收尾标记";
+            Add(rep, GuardLevel.Ok, "上次退出", state + " · " + evidence + "，判为正常收尾", "无需处理。");
             return;
         }
 
-        Add(rep, GuardLevel.Warn, "上次退出", state + " · 进程已消失且偏好文件没有在其后被回写",
-            "上次疑似异常退出。先把上面的致命项处理掉再开工程；日志目录里有内容的话对照一下崩溃前的时间点。");
+        if (verdict == ExitVerdict.Uncertain)
+        {
+            string pref = prefsWrite.HasValue
+                ? "偏好最后写入 " + prefsWrite.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")
+                : "偏好写入时间不可用";
+            Add(rep, GuardLevel.Info, "上次退出", state + " · 没有进程退出码；" + pref + "，证据不足",
+                "无法判定上次是正常退出还是异常退出。让 watch / daemon / 托盘在 AE 运行期间常驻，才能保留进程句柄并读取退出码；也可对照 Windows 事件查看器中的 Application Error / Windows Error Reporting。");
+            return;
+        }
+
+        string exit = st.ExitCode.HasValue ? " · 退出码 " + FormatExitCode(st.ExitCode.Value) : "";
+        Add(rep, GuardLevel.Warn, "上次退出", state + exit + " · 非零进程退出码",
+            "上次疑似异常退出；非零退出码也可能来自外部结束进程，需结合事件查看器与崩溃日志确认。先处理上面的致命项，再对照崩溃前时间点排查。");
     }
 
     private static void CheckAutoSave(GuardReport rep, AEPrefs prefs)
@@ -983,7 +1039,8 @@ public static class Guard
     /// 记下"这一刻我看到的 AE"。托盘每轮采样都会调一次，所以写失败的代价只是丢了
     /// 一次诊断基线——这就是这里把异常全部吞掉的原因。
     /// </summary>
-    public static bool RecordRunning(Config cfg, int pid, string phase, double privateMB, double workingSetMB)
+    public static bool RecordRunning(Config cfg, int pid, string phase, double privateMB, double workingSetMB,
+        DateTime? processStartUtc = null)
     {
         try
         {
@@ -994,13 +1051,26 @@ public static class Guard
                 PrivateMB = privateMB,
                 WorkingSetMB = workingSetMB,
                 LastSeenUtc = DateTime.UtcNow,
-                Graceful = false
+                Graceful = false,
+                ProcessStartUtc = processStartUtc
             };
-            if (!string.IsNullOrEmpty(cfg.ToolDir)) Directory.CreateDirectory(cfg.ToolDir);
-            AtomicFiles.WriteAllText(cfg.GuardStatePath, SerializeState(s));
-            return true;
+            return WriteState(cfg, s);
         }
         catch { return false; }
+    }
+
+    public static bool RecordExit(Config cfg, GuardState state)
+    {
+        if (state == null) return false;
+        try { return WriteState(cfg, state); }
+        catch { return false; }
+    }
+
+    private static bool WriteState(Config cfg, GuardState state)
+    {
+        if (!string.IsNullOrEmpty(cfg.ToolDir)) Directory.CreateDirectory(cfg.ToolDir);
+        AtomicFiles.WriteAllText(cfg.GuardStatePath, SerializeState(state));
+        return true;
     }
 
     // ── 小工具 ────────────────────────────────────────────────────

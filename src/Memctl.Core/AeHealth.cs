@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using memctl.Probe;
 
 namespace memctl.Core;
@@ -9,7 +10,8 @@ public enum HealthEventKind
     Hung,
     Recovered,
     AbnormalExit,
-    CleanExit
+    CleanExit,
+    ExitUncertain
 }
 
 /// <summary>一条健康事件。Title 为空表示只记录、不弹气泡。</summary>
@@ -26,7 +28,6 @@ public sealed class HealthEvent
 /// AE 崩溃与未响应观测。原来只活在托盘的 TrayContext.WatchHealth 里，
 /// 下沉到 Core 之后托盘 / daemon / watch 三种宿主都能触发取证——
 /// 否则无界面模式永远拿不到崩溃前的最后几行。
-/// 气泡文案逐字保留自托盘版本，老用户看到的提示不变。
 /// </summary>
 public sealed class AeHealthWatcher
 {
@@ -44,6 +45,8 @@ public sealed class AeHealthWatcher
     private readonly HungWatcher _hung = new();
     private bool _hungAlerted;
     private bool _hungNow;
+    private Process _aeProcess;
+    private int _aeProcessPid;
 
     /// <summary>状态文件的上次写入依据：阶段变化或超过 15 秒才重写，避免每 2 秒一次磁盘写。</summary>
     private int _healthPid;
@@ -82,12 +85,21 @@ public sealed class AeHealthWatcher
 
             if (pid > 0)
             {
+                TrackProcess(pid);
+                DateTime? processStartUtc = null;
+                try
+                {
+                    if (_aeProcess != null && _aeProcessPid == pid)
+                        processStartUtc = _aeProcess.StartTime.ToUniversalTime();
+                }
+                catch { }
+
                 string phase = _aePhase.Current.ToString();
                 if (pid != _healthPid ||
                     !string.Equals(phase, _healthPhase, StringComparison.Ordinal) ||
                     (DateTime.UtcNow - _healthAt).TotalSeconds >= 15)
                 {
-                    if (Guard.RecordRunning(_cfg, pid, phase, ae.PrivateMB, ae.WorkingSetMB))
+                    if (Guard.RecordRunning(_cfg, pid, phase, ae.PrivateMB, ae.WorkingSetMB, processStartUtc))
                     {
                         _healthPid = pid;
                         _healthPhase = phase;
@@ -138,34 +150,101 @@ public sealed class AeHealthWatcher
         _hungAlerted = false;
 
         GuardState st = Guard.ReadState(_cfg);
-        ExitVerdict verdict = Guard.ClassifyExit(st, false, PrefsWriteUtc(_cfg));
+        int? exitCode = null;
+        DateTime? exitTimeUtc = null;
+        if (st != null && st.Pid == _aeProcessPid) TryReadExit(out exitCode, out exitTimeUtc);
+        DateTime? prefsWrite = PrefsWriteUtc(_cfg);
+        ExitVerdict verdict = Guard.ClassifyExit(st, false, prefsWrite, exitCode);
+        if (st != null)
+        {
+            st.ExitCode = exitCode;
+            st.ExitTimeUtc = exitTimeUtc;
+            st.ExitEvidence = exitCode.HasValue
+                ? "进程退出码 " + Guard.FormatExitCode(exitCode.Value)
+                : "没有可用进程退出码；偏好时间戳不足以判定退出原因";
+            Guard.RecordExit(_cfg, st);
+        }
+        ReleaseProcess();
+
         if (verdict == ExitVerdict.Suspect && st != null)
         {
             DateTime at = DateTime.Now;
             string zip = BlackBox.IncidentPath(_cfg, at);
             string rel = Path.Combine("incidents", Path.GetFileName(zip));
-            BlackBox.Event(_cfg, "ae-exit", "verdict=Suspect package=" + rel);
+            string evidence = exitCode.HasValue ? Guard.FormatExitCode(exitCode.Value) : "未知";
+            BlackBox.Event(_cfg, "ae-exit", "verdict=Suspect exitCode=" + evidence + " package=" + rel);
 
             // 打包要扫缓存目录、跑体检，1~2 秒起步，不能在采样线程里同步做完再返回。
             // zip 路径由时间戳直接算出，气泡里可以先给出路径，文件随后落盘。
             if (_packIncident)
-                Task.Run(() => BlackBox.PackIncident(_cfg, st, "AE 异常退出（进程消失且偏好文件没有在其后被回写）", at));
+                Task.Run(() => BlackBox.PackIncident(_cfg, st,
+                    "AE 疑似异常退出（非零进程退出码 " + evidence + "）", at));
 
             events.Add(new HealthEvent
             {
                 Kind = HealthEventKind.AbnormalExit,
-                Title = "AE 异常退出",
-                Text = $"崩溃前的状态已记录：阶段 {st.Phase ?? "未知"} · 私有 {st.PrivateMB:F0} MB · 最后观察 {st.LastSeenUtc.ToLocalTime():HH:mm:ss}。 取证包：{zip}",
+                Title = "AE 疑似异常退出",
+                Text = $"进程退出码 {evidence}。崩溃前的状态已记录：阶段 {st.Phase ?? "未知"} · 私有 {st.PrivateMB:F0} MB · 最后观察 {st.LastSeenUtc.ToLocalTime():HH:mm:ss}。 取证包：{zip}",
                 State = st
             });
         }
         else if (verdict == ExitVerdict.Clean)
         {
-            BlackBox.Event(_cfg, "ae-exit", "verdict=Clean");
-            Log.Write(_cfg.LogPath, "AE 正常退出（偏好文件在其后被回写过）");
-            events.Add(new HealthEvent { Kind = HealthEventKind.CleanExit, Text = "AE 正常退出（偏好文件在其后被回写过）" });
+            BlackBox.Event(_cfg, "ae-exit", "verdict=Clean exitCode=0");
+            Log.Write(_cfg.LogPath, "AE 正常退出（进程退出码 0）");
+            events.Add(new HealthEvent { Kind = HealthEventKind.CleanExit, Text = "AE 正常退出（进程退出码 0）" });
+        }
+        else if (verdict == ExitVerdict.Uncertain)
+        {
+            BlackBox.Event(_cfg, "ae-exit", "verdict=Uncertain");
+            Log.Write(_cfg.LogPath, "AE 已退出，但没有可用退出码，退出原因证据不足");
+            events.Add(new HealthEvent
+            {
+                Kind = HealthEventKind.ExitUncertain,
+                Text = "AE 已退出，退出原因证据不足；未将偏好时间戳当作正常或异常退出的定论",
+                State = st
+            });
         }
         return events;
+    }
+
+    private void TrackProcess(int pid)
+    {
+        if (_aeProcess != null && _aeProcessPid == pid) return;
+        ReleaseProcess();
+        try
+        {
+            Process candidate = Process.GetProcessById(pid);
+            if (!string.Equals(candidate.ProcessName, "AfterFX", StringComparison.OrdinalIgnoreCase))
+            {
+                candidate.Dispose();
+                return;
+            }
+            _aeProcess = candidate;
+            _aeProcessPid = pid;
+        }
+        catch { }
+    }
+
+    private void TryReadExit(out int? exitCode, out DateTime? exitTimeUtc)
+    {
+        exitCode = null;
+        exitTimeUtc = null;
+        if (_aeProcess == null) return;
+        try
+        {
+            if (!_aeProcess.HasExited) return;
+            exitCode = _aeProcess.ExitCode;
+            try { exitTimeUtc = _aeProcess.ExitTime.ToUniversalTime(); } catch { }
+        }
+        catch { }
+    }
+
+    private void ReleaseProcess()
+    {
+        try { _aeProcess?.Dispose(); } catch { }
+        _aeProcess = null;
+        _aeProcessPid = 0;
     }
 
     private static IntPtr FindAeWindow(Sample sample, out int pid)
@@ -186,8 +265,8 @@ public sealed class AeHealthWatcher
     }
 
     /// <summary>
-    /// 主偏好文件的最后写入时间。AE 正常退出会把整份偏好回写，
-    /// 这是外部唯一能拿到的收尾痕迹；拿不到就宁可判成"疑似异常退出"。
+    /// 主偏好文件的最后写入时间，只作为体检报告的时间线索。
+    /// AE 或 memctl 都可能在运行期间写偏好，所以它不能证明进程是正常还是异常退出。
     /// </summary>
     public static DateTime? PrefsWriteUtc(Config cfg)
     {

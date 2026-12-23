@@ -72,15 +72,43 @@ public sealed class PluginRule
     public string Source { get; set; }
 }
 
+public sealed class PagefileSettingBackup
+{
+    public string Name { get; set; }
+    public uint InitialSize { get; set; }
+    public uint MaximumSize { get; set; }
+}
+
+public sealed class PagefileBackup
+{
+    public bool? AutomaticManaged { get; set; }
+    public List<PagefileSettingBackup> Settings { get; set; } = new();
+
+    public bool IsValid()
+    {
+        if (!AutomaticManaged.HasValue || Settings == null) return false;
+        foreach (PagefileSettingBackup setting in Settings)
+            if (setting == null || string.IsNullOrWhiteSpace(setting.Name)) return false;
+        return true;
+    }
+}
+
 public sealed class SavedState
 {
     public string TempOriginal { get; set; }
     public string TmpOriginal { get; set; }
+    public bool TempOriginalExists { get; set; }
+    public bool TmpOriginalExists { get; set; }
+    public string TempOriginalType { get; set; }
+    public string TmpOriginalType { get; set; }
+    public bool TempSnapshotComplete { get; set; }
     public bool TempApplied { get; set; }
     public bool PagefileApplied { get; set; }
     public bool PriorityApplied { get; set; }
     public bool AutostartApplied { get; set; }
+    /// <summary>v1.1.1 及更早版本只保存了页文件路径；信息不足，不能据此安全回退。</summary>
     public string PagefileOriginal { get; set; }
+    public PagefileBackup PagefileBackup { get; set; }
 }
 
 /// <summary>
@@ -253,8 +281,8 @@ public sealed class Config
     [JsonIgnore] public string IncidentsDir => Path.Combine(ToolDir, "incidents");
 
     /// <summary>
-    /// 上次观测到的 AE 进程状态。放在工具目录而不是日志目录：日志会被截断，
-    /// 而这份状态是"上次是否异常退出"的唯一依据，不能跟着日志一起被删。
+    /// 上次观测到的 AE 进程状态与可取得的退出证据。放在工具目录而不是日志目录：日志会被截断，
+    /// 这份状态不能跟着日志一起被删。
     /// </summary>
     [JsonIgnore] public string GuardStatePath => Path.Combine(ToolDir, "guard-state.json");
 
@@ -424,11 +452,14 @@ public sealed class Config
 
     public void Save()
     {
-        try
-        {
-            Directory.CreateDirectory(ToolDir);
-            AtomicFiles.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
-        }
+        try { SaveOrThrow(); }
         catch { }
+    }
+
+    /// <summary>系统级修改前先持久化回退快照；保存失败时必须阻止后续修改。</summary>
+    public void SaveOrThrow()
+    {
+        Directory.CreateDirectory(ToolDir);
+        AtomicFiles.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
     }
 }
