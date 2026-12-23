@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
 
@@ -36,9 +37,43 @@ jobs:
         run: |
           $exe = "src\Memctl.Cli\bin\Release\net10.0\memctl.exe"
           # 只验证命令能跑通并给出输出，不校验具体数值 —— CI 上没有 AE，数值没有意义
-          foreach ($cmd in @('status', 'budget', 'preflight', 'guard')) {
+          foreach ($cmd in @('status', 'budget', 'preflight', 'guard', 'blackbox', 'version')) {
             Write-Host "--- $cmd ---"
             & $exe $cmd
             Write-Host ""
           }
-          Write-Host "四个子命令均已执行完毕"
+          Write-Host "六个子命令均已执行完毕"
+
+  release:
+    name: 打包免安装发布
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 发布自包含版本（对方电脑不需要装 .NET 运行时）
+        run: |
+          dotnet publish src\Memctl.Cli\Memctl.Cli.csproj -c Release -r win-x64 --self-contained true -o dist --nologo
+          dotnet publish src\Memctl.Tray\Memctl.Tray.csproj -c Release -r win-x64 --self-contained true -o dist --nologo
+
+      - name: 附上便携快捷脚本与说明
+        shell: pwsh
+        run: |
+          Copy-Item portable\*.cmd dist\
+          Copy-Item portable\使用说明-给朋友.txt dist\
+          Compress-Archive -Path dist\* -DestinationPath memctl-win-x64.zip -Force
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: 创建 Release 并上传
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME "memctl-win-x64.zip" --title "$env:GITHUB_REF_NAME" --generate-notes
