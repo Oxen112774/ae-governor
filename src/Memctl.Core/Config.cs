@@ -103,7 +103,44 @@ public sealed class PathChoice
 public sealed class Config
 {
     /// <summary>工作根目录。缓存、临时文件、日志都在这里。</summary>
-    public string Root { get; set; } = @"E:\var";
+    public string Root { get; set; }
+
+    /// <summary>根目录回退说明。非空表示默认根不可用、自动换到了哪里，status/diag 里展示。</summary>
+    [JsonIgnore] public string RootNote { get; set; }
+
+    public Config()
+    {
+        Root = ResolveDefaultRoot(out string note);
+        RootNote = note;
+    }
+
+    /// <summary>
+    /// 默认工作根：优先 E:\var（历史默认），不可用时回退到本地数据目录。
+    /// 为什么不直接用 exe 目录：便携包常放在 U 盘或只读介质上，本地数据目录永远可写。
+    /// 想固定位置：环境变量 MEMCTL_ROOT，或配置文件里的 Root，两者都会覆盖这里的默认值。
+    /// </summary>
+    private static string ResolveDefaultRoot(out string note)
+    {
+        note = null;
+        const string preferred = @"E:\var";
+        bool usable;
+        try
+        {
+            // E 盘存在时保持老行为：自动创建 E:\var；盘不存在时 CreateDirectory 会失败 → 回退。
+            Directory.CreateDirectory(preferred);
+            usable = AePaths.CanWrite(preferred);
+        }
+        catch { usable = false; }
+
+        if (usable) return preferred;
+
+        string fallback = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "memctl");
+        try { Directory.CreateDirectory(fallback); } catch { }
+        note = "默认工作根 " + preferred + " 不存在或不可写，已回退到 " + fallback +
+               "。想固定位置：设环境变量 MEMCTL_ROOT，或改配置文件里的 Root。";
+        return fallback;
+    }
 
     /// <summary>对外只暴露意图，不暴露阈值。</summary>
     [JsonConverter(typeof(JsonStringEnumConverter))]

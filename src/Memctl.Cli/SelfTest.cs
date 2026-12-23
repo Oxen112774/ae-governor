@@ -340,6 +340,17 @@ public static partial class SelfTest
         RunBlackBoxTests();
         RunProtectTests();
 
+        // v1.1.0：版本与默认工作根
+        string asmVer = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3);
+        Check("版本号可读取（version / diag 用）", !string.IsNullOrWhiteSpace(asmVer), "实际 " + asmVer);
+        var cfgRoot = new memctl.Core.Config();
+        bool rootOk = memctl.Core.AePaths.CanWrite(cfgRoot.Root);
+        Check("默认工作根存在且可写，或已自动回退", rootOk,
+            rootOk ? "实际 " + cfgRoot.Root : "不可写：" + cfgRoot.Root + " · " + cfgRoot.RootNote);
+        Check("回退说明与实际根一致（在默认根则无说明，已回退则有说明）",
+            (cfgRoot.Root == @"E:\var") == string.IsNullOrWhiteSpace(cfgRoot.RootNote),
+            "根 " + cfgRoot.Root + " · 说明 " + (cfgRoot.RootNote ?? "无"));
+
         Console.WriteLine();
         Console.WriteLine($"通过 {_pass}，失败 {_fail}");
         Console.WriteLine();

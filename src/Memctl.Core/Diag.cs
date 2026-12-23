@@ -111,6 +111,9 @@ public static class Diag
         d.LogTail = Tail(cfg.LogPath, 20);
         d.Notes.Add("体检结论  " + g.Conclusion);
         d.Notes.Add("工作目录  " + cfg.ToolDir);
+        if (!string.IsNullOrWhiteSpace(cfg.RootNote))
+            d.Notes.Add("目录回退  " + cfg.RootNote);
+        d.Notes.Add("程序版本  " + (System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "未标注"));
         return d;
     }
 

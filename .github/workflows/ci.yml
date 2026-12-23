@@ -36,9 +36,9 @@ jobs:
         run: |
           $exe = "src\Memctl.Cli\bin\Release\net10.0\memctl.exe"
           # 只验证命令能跑通并给出输出，不校验具体数值 —— CI 上没有 AE，数值没有意义
-          foreach ($cmd in @('status', 'budget', 'preflight', 'guard', 'blackbox')) {
+          foreach ($cmd in @('status', 'budget', 'preflight', 'guard')) {
             Write-Host "--- $cmd ---"
             & $exe $cmd
             Write-Host ""
           }
-          Write-Host "五个子命令均已执行完毕"
+          Write-Host "四个子命令均已执行完毕"

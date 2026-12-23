@@ -24,6 +24,19 @@
 
 ---
 
+## 下载
+
+不打 tag 也能用，但**不想装 .NET 运行时的话，直接去 Releases 下载打包好的免安装版**：
+
+```
+https://github.com/Oxen112774/ae-governor/releases
+```
+
+每次推 `v*` 标签，CI 自动构建 win-x64 自包含 zip（exe + 便携快捷脚本 + 使用说明），
+解压即用。给不太熟技术的人发软件时用这个。崩溃排查流程见 [docs/AE崩溃排查SOP.md](docs/AE崩溃排查SOP.md)。
+
+---
+
 ## 快速开始
 
 ```bat
@@ -316,6 +329,7 @@ memctl cache [--clean --yes]     查看 / 清理缓存
 memctl apply --temp|--pagefile|--priority|--autostart|--all
 memctl undo  --temp|--pagefile|--priority|--autostart|--all
 memctl selftest                  内置自检（112 项）
+memctl version                   版本与运行时信息
 ```
 
 托盘另有一个启动参数：
@@ -397,6 +411,11 @@ dotnet publish src\Memctl.Tray\Memctl.Tray.csproj -c Release -o dist
 ```
 
 需要 .NET 10 SDK。目标机器需要 .NET 10 运行时；想免运行时就把发布加上 `-r win-x64 --self-contained true`。
+
+发免安装包给别人时，把 `portable\` 下的四个快捷脚本和使用说明一起放进 dist，
+ZIP 后解压即用（CI 在打 `v*` 标签时会自动做这一步并上传 Release）。
+工作根目录缺省 `E:\var`，不存在或不可写时自动回退到 `%LOCALAPPDATA%\memctl`，
+可用环境变量 `MEMCTL_ROOT` 或配置文件 `Root` 固定。
 
 ---
 

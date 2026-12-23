@@ -75,6 +75,10 @@ internal static class Program
                     return CmdDiag();
                 case "selftest":
                     return SelfTest.Run();
+                case "version":
+                case "--version":
+                case "-v":
+                    return CmdVersion();
                 case "help":
                 case "-h":
                 case "--help":
@@ -93,11 +97,25 @@ internal static class Program
         }
     }
 
+    private static int CmdVersion()
+    {
+        string v = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "0.0.0";
+        Console.WriteLine();
+        Console.WriteLine("memctl " + v + "  ·  Windows x64  ·  .NET " + Environment.Version);
+        Console.WriteLine("仓库  https://github.com/Oxen112774/ae-governor");
+        Console.WriteLine("命令列表：memctl help");
+        Console.WriteLine();
+        return 0;
+    }
+
     private static int CmdHelp()
     {
         Console.WriteLine();
         Console.WriteLine("memctl · AE 全过程内存调度器");
+        if (!string.IsNullOrWhiteSpace(_cfg?.RootNote))
+            Console.WriteLine("注意  " + _cfg.RootNote);
         Console.WriteLine();
+        Console.WriteLine("  memctl version                显示版本与运行时信息");
         Console.WriteLine("  memctl status                 看一次当前状态、所处阶段和判定");
         Console.WriteLine("  memctl watch [--verbose]      常驻盯守：自动判阶段、自动介入");
         Console.WriteLine("  memctl daemon                 无界面常驻（供开机自启调用）");

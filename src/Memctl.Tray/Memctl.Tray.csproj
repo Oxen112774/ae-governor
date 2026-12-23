@@ -6,6 +6,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
+    <Version>1.1.0</Version>
     <RootNamespace>memctl.tray</RootNamespace>
     <AssemblyName>memctl-tray</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
