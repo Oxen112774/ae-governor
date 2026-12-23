@@ -21,6 +21,7 @@ public sealed class Snapshot
     public static Snapshot Sample()
     {
         Snapshot s = new Snapshot();
+        if (!OperatingSystem.IsWindows()) return s;
         Native.MEMORYSTATUSEX ms = new Native.MEMORYSTATUSEX();
         ms.dwLength = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.MEMORYSTATUSEX>();
         if (Native.GlobalMemoryStatusEx(ref ms))
@@ -81,6 +82,8 @@ public sealed class Sample
     public Snapshot System;
     public List<ProcEntry> Procs;
     public AeSignals Ae;
+    /// <summary>只聚合 AfterFX；Ae 仍表示用于阶段判定的主编辑器，二者不能混用。</summary>
+    public AeSignals AfterFX;
     /// <summary>显存与页文件使用率。拿不到时 Available = false 且 Source 写明原因。</summary>
     public GpuSample Gpu = new GpuSample { Available = false, Source = "不可用：尚未采样" };
 }
@@ -108,11 +111,17 @@ public sealed class Sampler
         public DateTime started = DateTime.MaxValue;
     }
 
+    private sealed class SignalHistory
+    {
+        public DateTime FirstSeen = DateTime.MinValue;
+        public bool Seen;
+        public readonly Queue<(DateTime at, double mb)> Slope = new();
+    }
+
     private readonly Dictionary<int, Hist> _prev = new();
     private readonly Dictionary<int, double> _idle = new();
-    private readonly Queue<(DateTime at, double mb)> _slope = new();
-    private DateTime _aeFirstSeen = DateTime.MinValue;
-    private bool _aeSeen;
+    private readonly SignalHistory _primaryHistory = new();
+    private readonly SignalHistory _afterFxHistory = new();
     private DateTime _lastFrame = DateTime.MinValue;
 
     public Sample Collect(Config cfg)
@@ -198,37 +207,9 @@ public sealed class Sampler
             }
         }
 
-        AeSignals ae = new AeSignals { Name = primaryName };
-        if (primary != null)
-        {
-            ae.Exists = true;
-            ae.ProcessCount = primary.count;
-            ae.PrivateMB = primary.priv;
-            ae.WorkingSetMB = primary.ws;
-            ae.Foreground = primary.fg;
-            ae.CpuPercent = primary.cpu / frame / Math.Max(1, Environment.ProcessorCount) * 100.0;
-        }
-
-        if (ae.Exists)
-        {
-            if (!_aeSeen) { _aeFirstSeen = now; _aeSeen = true; }
-            DateTime anchor = primary.started == DateTime.MaxValue ? _aeFirstSeen : primary.started;
-            ae.UptimeSeconds = Math.Max(0, (now - anchor).TotalSeconds);
-
-            _slope.Enqueue((now, ae.PrivateMB));
-            while (_slope.Count > 0 && (now - _slope.Peek().at).TotalSeconds > 30) _slope.Dequeue();
-            if (_slope.Count >= 2)
-            {
-                var first = _slope.Peek();
-                double dt = Math.Max(1, (now - first.at).TotalSeconds);
-                ae.PrivateSlopeMBps = (ae.PrivateMB - first.mb) / dt;
-            }
-        }
-        else
-        {
-            _aeSeen = false;
-            _slope.Clear();
-        }
+        AeSignals ae = BuildSignal(primaryName, primary, now, frame, _primaryHistory);
+        editors.TryGetValue("AfterFX", out Acc afterFx);
+        AeSignals actualAe = BuildSignal("AfterFX", afterFx, now, frame, _afterFxHistory);
 
         if (_prev.Count > procs.Count * 2 + 64) Prune(procs);
 
@@ -245,7 +226,40 @@ public sealed class Sampler
             gpu = new GpuSample { Available = false, Source = "不可用：" + ex.Message };
         }
 
-        return new Sample { System = Snapshot.Sample(), Procs = procs, Ae = ae, Gpu = gpu };
+        return new Sample { System = Snapshot.Sample(), Procs = procs, Ae = ae, AfterFX = actualAe, Gpu = gpu };
+    }
+
+    private static AeSignals BuildSignal(string name, Acc acc, DateTime now, double frame, SignalHistory history)
+    {
+        AeSignals signal = new AeSignals { Name = name };
+        if (acc == null)
+        {
+            history.Seen = false;
+            history.Slope.Clear();
+            return signal;
+        }
+
+        signal.Exists = true;
+        signal.ProcessCount = acc.count;
+        signal.PrivateMB = acc.priv;
+        signal.WorkingSetMB = acc.ws;
+        signal.Foreground = acc.fg;
+        signal.CpuPercent = acc.cpu / frame / Math.Max(1, Environment.ProcessorCount) * 100.0;
+
+        if (!history.Seen) { history.FirstSeen = now; history.Seen = true; }
+        DateTime anchor = acc.started == DateTime.MaxValue ? history.FirstSeen : acc.started;
+        signal.UptimeSeconds = Math.Max(0, (now - anchor).TotalSeconds);
+
+        history.Slope.Enqueue((now, signal.PrivateMB));
+        while (history.Slope.Count > 0 && (now - history.Slope.Peek().at).TotalSeconds > 30)
+            history.Slope.Dequeue();
+        if (history.Slope.Count >= 2)
+        {
+            var first = history.Slope.Peek();
+            double dt = Math.Max(1, (now - first.at).TotalSeconds);
+            signal.PrivateSlopeMBps = (signal.PrivateMB - first.mb) / dt;
+        }
+        return signal;
     }
 
     private void Prune(List<ProcEntry> alive)

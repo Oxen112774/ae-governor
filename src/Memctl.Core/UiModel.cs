@@ -257,17 +257,7 @@ public sealed class UiState
         string mfrN = prefs?.Get("Concurrent Frame Rendering", "Number of Concurrent Frame Renders");
         string mfrReserve = prefs?.Get("Concurrent Frame Rendering", "Reserved CPU Power");
 
-        double cacheFree = -1;
-        if (!string.IsNullOrEmpty(cacheDir))
-        {
-            try
-            {
-                string root = Path.GetPathRoot(cacheDir);
-                if (!string.IsNullOrEmpty(root))
-                    cacheFree = new DriveInfo(root).AvailableFreeSpace / 1073741824.0;
-            }
-            catch { }
-        }
+        double cacheFree = guard?.CacheFreeGB ?? -1;
 
         string install = null;
         if (!string.IsNullOrEmpty(exe))
@@ -280,16 +270,9 @@ public sealed class UiState
             }
             catch { }
         }
-        if (install == null)
+        if (install == null && !string.IsNullOrEmpty(guard?.SupportFiles))
         {
-            // AE 没在跑时拿不到进程路径，但安装位置是静态的。
-            // 这里回落到 detect 用的同一套探测，否则面板会显示「未知」，
-            // 而 memctl detect 却能扫到——同一件事两个答案最让人不信任。
-            try
-            {
-                string sf = AePaths.KnownSupportFiles(cfg);
-                if (!string.IsNullOrEmpty(sf)) install = Path.GetDirectoryName(sf);
-            }
+            try { install = Path.GetDirectoryName(guard.SupportFiles); }
             catch { }
         }
 

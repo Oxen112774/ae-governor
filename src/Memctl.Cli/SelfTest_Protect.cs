@@ -48,6 +48,7 @@ public static partial class SelfTest
         {
             System = new Snapshot { TotalPhys = 16UL << 30, AvailPhys = 8UL << 30, CommitUsed = 91, CommitLimit = 100 },
             Ae = new AeSignals { Exists = true, Name = "AfterFX", PrivateMB = 10000, WorkingSetMB = 5000 },
+            AfterFX = new AeSignals { Exists = true, Name = "AfterFX", PrivateMB = 10000, WorkingSetMB = 5000 },
             Gpu = new GpuSample { Available = false, Source = "不可用：test" },
             Procs = new List<ProcEntry>
             {
@@ -63,6 +64,20 @@ public static partial class SelfTest
             commitAdvice.Headline.Contains("91%") && commitAdvice.Headline.Contains("AE 私有") &&
             commitAdvice.Steps.Exists(s => s.Contains("memctl ae --mfr=")),
             commitAdvice?.Headline);
+
+        Sample otherEditorHot = new Sample
+        {
+            System = hot.System,
+            Ae = new AeSignals { Exists = true, Name = "JianyingPro", PrivateMB = 20000 },
+            AfterFX = AeSignals.Absent,
+            Gpu = noGpu.Gpu,
+            Procs = new List<ProcEntry>()
+        };
+        ProtectAdvice otherAdvice = Protect.Evaluate(cfg, otherEditorHot, null, readings)
+            .Find(a => a.Resource == PressureResource.Commit);
+        Check("其它编辑器占用较大时保护建议不冒充 AE 私有内存",
+            otherAdvice != null && otherAdvice.Headline.Contains("AE 未运行") &&
+            !otherAdvice.Headline.Contains("AE 私有"), otherAdvice?.Headline);
 
         // AE 没在跑：提交警告不出建议，提交危险仍然出
         Sample idleWatch = new Sample

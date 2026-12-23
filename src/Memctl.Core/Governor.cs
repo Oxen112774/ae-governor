@@ -76,7 +76,7 @@ public sealed class Governor
         {
             _preflightPhase = o.Phase;
             _preflightAt = DateTime.UtcNow;
-            o.Notices.AddRange(Preflight.Check(_cfg, s, s.Ae, prefs));
+            o.Notices.AddRange(Preflight.Check(_cfg, s, s.AfterFX, prefs));
         }
 
         // 保护模式：只读判定 + 边沿触发，不写偏好、不下发任何动作
@@ -91,11 +91,7 @@ public sealed class Governor
             o.AeHung = _health.Hung;
         }
 
-        if (_tracker != null)
-        {
-            if (changed) BlackBox.Event(_cfg, "phase", "phase=" + o.Phase);
-            BlackBox.Record(_cfg, o);
-        }
+        if (_tracker != null) RecordMonitor(o);
 
         return o;
     }
@@ -122,14 +118,15 @@ public sealed class Governor
     }
 
     /// <summary>只读巡检：采样并判阶段，但不执行任何动作。status 用这个。</summary>
-    public Outcome Peek()
+    public Outcome Peek(Sample sample = null)
     {
-        Sample s = _sampler.Collect(_cfg);
-        _machine.Update(s.Ae, out _);
+        Sample s = sample ?? _sampler.Collect(_cfg);
+        bool changed = _machine.Update(s.Ae, out _);
         Outcome o = new Outcome
         {
             Sample = s,
             Phase = _machine.Current,
+            PhaseChanged = changed,
             Policy = PolicyTable.For(_cfg.Intent, _machine.Current)
         };
 
@@ -141,7 +138,15 @@ public sealed class Governor
             o.HealthEvents = _health.Feed(o);
             o.AeHung = _health.Hung;
         }
+        RecordMonitor(o);
         return o;
+    }
+
+    private void RecordMonitor(Outcome o)
+    {
+        if (_tracker == null) return;
+        if (o.PhaseChanged) BlackBox.Event(_cfg, "phase", "phase=" + o.Phase);
+        BlackBox.Record(_cfg, o);
     }
 
     public List<ProcEntry> SampleProcs() => _sampler.Collect(_cfg).Procs;

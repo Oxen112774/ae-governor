@@ -192,7 +192,7 @@ public sealed class AEPrefs
     }
 
     /// <summary>写回磁盘，先备份。</summary>
-    public string Commit()
+    public string Commit(bool allowAeRunning = false)
     {
         string bak = FilePath + ".memctl.bak";
         if (!File.Exists(bak)) File.Copy(FilePath, bak, false);
@@ -203,7 +203,9 @@ public sealed class AEPrefs
             sb.Append(_lines[i]);
             if (i < _lines.Length - 1) sb.Append(nl);
         }
-        File.WriteAllBytes(FilePath, Enc.GetBytes(sb.ToString()));
+        if (!allowAeRunning && Guard.IsAeRunning())
+            throw new InvalidOperationException("AE 正在运行，已停止写入偏好，避免覆盖 AE 的改动。");
+        AtomicFiles.WriteAllBytes(FilePath, Enc.GetBytes(sb.ToString()));
         return bak;
     }
 
@@ -256,7 +258,7 @@ public sealed class AEPrefs
         List<string> list = new List<string>();
         try
         {
-            foreach (string f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            foreach (string f in SafeFileEnumerator.Files(dir, allowReparseRoot: true))
             {
                 string e = Path.GetExtension(f).ToLowerInvariant();
                 if (e == ".aex" || e == ".plugin") list.Add(f);

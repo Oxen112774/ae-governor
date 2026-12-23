@@ -74,7 +74,7 @@ public static class BlackBox
     }
 
     public static string IncidentPath(Config cfg, DateTime localTime) =>
-        Path.Combine(cfg.IncidentsDir, "incident-" + localTime.ToString("yyyyMMdd-HHmmss", Inv) + ".zip");
+        Path.Combine(cfg.IncidentsDir, "incident-" + localTime.ToString("yyyyMMdd-HHmmss-fff", Inv) + ".zip");
 
     /// <summary>已生成的取证包，新的在前。</summary>
     public static List<string> ListIncidents(Config cfg)
@@ -98,10 +98,10 @@ public static class BlackBox
     public static string PackIncident(Config cfg, GuardState last, string reason, DateTime? at = null)
     {
         string zip = IncidentPath(cfg, at ?? DateTime.Now);
+        string tmp = zip + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             Directory.CreateDirectory(cfg.IncidentsDir);
-            string tmp = zip + ".tmp";
 
             bool aeLogIncluded = false;
             string aeLogNote = "未附带 AE 日志（未找到日志文件或已关闭 IncludeAeLog）。";
@@ -124,7 +124,7 @@ public static class BlackBox
                 AddText(za, "manifest.txt", manifest);
                 AddText(za, "blackbox-tail.log", string.Join("\n", Tail(cfg, cfg.BlackBox.TailEntries)));
                 AddText(za, "environment.txt", SafeDiag(cfg));
-                AddText(za, "guard-state.json", ReadTextOrEmpty(cfg.GuardStatePath));
+                AddText(za, "guard-state.json", last == null ? "" : Guard.SerializeState(last));
                 AddText(za, "memctl-log-tail.txt", string.Join("\n", TailLines(cfg.LogPath, 50)));
                 if (aeLogIncluded) AddText(za, "ae-log-tail.txt", aeLogText);
             }
@@ -139,7 +139,7 @@ public static class BlackBox
             Log.Write(cfg.LogPath, "取证包生成失败：" + ex.Message);
             try
             {
-                if (File.Exists(zip + ".tmp")) File.Delete(zip + ".tmp");
+                if (File.Exists(tmp)) File.Delete(tmp);
             }
             catch { }
             return null;
@@ -153,7 +153,7 @@ public static class BlackBox
     {
         Sample s = o?.Sample;
         Snapshot sys = s?.System ?? new Snapshot();
-        AeSignals ae = s?.Ae;
+        AeSignals ae = s?.AfterFX;
         GpuSample gpu = s?.Gpu;
         bool aeOn = ae != null && ae.Exists;
 
@@ -307,12 +307,6 @@ public static class BlackBox
         catch (Exception ex) { return "环境快照生成失败：" + ex.Message; }
     }
 
-    private static string ReadTextOrEmpty(string path)
-    {
-        try { return File.Exists(path) ? File.ReadAllText(path) : ""; }
-        catch { return ""; }
-    }
-
     private static List<string> TailLines(string path, int count)
     {
         List<string> all = new List<string>();
@@ -348,7 +342,7 @@ public static class BlackBox
             if (!Directory.Exists(logs)) return null;
 
             FileInfo newest = null;
-            foreach (string f in Directory.GetFiles(logs, "*", SearchOption.AllDirectories))
+            foreach (string f in SafeFileEnumerator.Files(logs, allowReparseRoot: true))
             {
                 try
                 {

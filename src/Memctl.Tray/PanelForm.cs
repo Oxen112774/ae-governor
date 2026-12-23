@@ -648,6 +648,7 @@ internal sealed class PanelForm : Form
     /// </summary>
     private void QueueFit()
     {
+        if (IsDisposed || Disposing) return;
         if (!IsHandleCreated)
         {
             FitWraps();
@@ -655,11 +656,18 @@ internal sealed class PanelForm : Form
         }
         if (_fitQueued) return;
         _fitQueued = true;
-        BeginInvoke(new Action(() =>
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                _fitQueued = false;
+                if (!IsDisposed && !Disposing) FitWraps();
+            }));
+        }
+        catch (InvalidOperationException)
         {
             _fitQueued = false;
-            if (!IsDisposed) FitWraps();
-        }));
+        }
     }
 
     // ── 六张卡片 ────────────────────────────────────────────────
@@ -1073,7 +1081,7 @@ internal sealed class PanelForm : Form
             Outcome o = _latest?.Invoke();
             if (o?.Sample != null)
             {
-                try { notices = Preflight.Check(_cfg, o.Sample, o.Sample.Ae, prefs); }
+                try { notices = Preflight.Check(_cfg, o.Sample, o.Sample.AfterFX, prefs); }
                 catch { }
             }
 

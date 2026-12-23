@@ -237,12 +237,15 @@ internal static class Program
         }
         catch (Exception ex) { Log.Write(_cfg.LogPath, "daemon 启动预检异常：" + ex.Message); }
 
-        while (true)
+        while (!_stop)
         {
             Outcome o = gov.Tick();
             Explain(o);
-            Thread.Sleep(Math.Max(500, _cfg.IntervalMs));
+            int remaining = Math.Max(500, _cfg.IntervalMs);
+            for (int i = 0; i < remaining / 50 && !_stop; i++) Thread.Sleep(50);
         }
+        Log.Write(_cfg.LogPath, "daemon 已退出");
+        return 0;
     }
 
     /// <summary>把所有干预写成"为什么"，这是可解释性的唯一落地点。</summary>
@@ -281,7 +284,7 @@ internal static class Program
         Console.WriteLine();
         Report.Report.Head("渲染前预检");
         Report.Report.Rule();
-        List<ActionRecord> list = Preflight.Check(_cfg, s, s.Ae, prefs);
+        List<ActionRecord> list = Preflight.Check(_cfg, s, s.AfterFX, prefs);
 
         bool blocking = false;
         foreach (ActionRecord a in list)
@@ -581,7 +584,7 @@ internal static class Program
             return 1;
         }
 
-        bool running = Process.GetProcessesByName("AfterFX").Length > 0;
+        bool running = Guard.IsAeRunning();
 
         Console.WriteLine();
         Report.Report.Head("After Effects");
@@ -621,7 +624,7 @@ internal static class Program
             return 0;
         }
 
-        string bak = prefs.Commit();
+        string bak = prefs.Commit(flags.Contains("force"));
         Console.WriteLine($"  已写入 {prefs.FilePath}");
         Console.WriteLine($"  原文件备份 {bak}");
         Console.WriteLine("  下次启动 AE 生效。");
@@ -1223,26 +1226,15 @@ Write-Output 'OK'
     {
         try
         {
-            ProcessStartInfo psi = new ProcessStartInfo(exe, args)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            using Process p = Process.Start(psi);
-            string o = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-            p.WaitForExit(60000);
-            return (p.HasExited ? p.ExitCode : -1, o);
+            var r = ProcessRunner.Run(exe, args, 60000);
+            return (r.ExitCode, r.Output);
         }
         catch (Exception ex) { return (-1, ex.Message); }
     }
 
     private static (int code, string output) RunPowerShell(string script)
     {
-        string file = Path.Combine(_cfg.ToolDir, "_op.ps1");
+        string file = Path.Combine(_cfg.ToolDir, "_op-" + Guid.NewGuid().ToString("N") + ".ps1");
         try
         {
             Directory.CreateDirectory(_cfg.ToolDir);
@@ -1269,19 +1261,5 @@ Write-Output 'OK'
         return sum;
     }
 
-    private static IEnumerable<string> SafeEnumerate(string dir)
-    {
-        Stack<string> stack = new Stack<string>();
-        stack.Push(dir);
-        while (stack.Count > 0)
-        {
-            string cur = stack.Pop();
-            string[] files = Array.Empty<string>();
-            string[] subs = Array.Empty<string>();
-            try { files = Directory.GetFiles(cur); } catch { }
-            try { subs = Directory.GetDirectories(cur); } catch { }
-            foreach (string f in files) yield return f;
-            foreach (string s in subs) stack.Push(s);
-        }
-    }
+    private static IEnumerable<string> SafeEnumerate(string dir) => SafeFileEnumerator.Files(dir);
 }

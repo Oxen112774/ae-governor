@@ -50,6 +50,7 @@ public static class EnvCheck
                 {
                     string root = Path.GetPathRoot(cacheDir);
                     if (!string.IsNullOrEmpty(root)) free = new DriveInfo(root).AvailableFreeSpace / GB;
+                    if (rep != null) rep.CacheFreeGB = free ?? -1;
                 }
                 catch { }
 
@@ -66,6 +67,7 @@ public static class EnvCheck
         try
         {
             supportFiles = AePaths.KnownSupportFiles(cfg);
+            if (rep != null) rep.SupportFiles = supportFiles;
             if (!string.IsNullOrEmpty(supportFiles))
             {
                 string exe = Path.Combine(supportFiles, "AfterFX.exe");
@@ -383,18 +385,9 @@ public static class EnvCheck
         {
             string script = "$m = Get-ProcessMitigation -Name AfterFX.exe -ErrorAction SilentlyContinue; " +
                             "if ($null -eq $m) { 'NONE' } else { $m | Format-List * }";
-            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe",
-                "-NoProfile -NonInteractive -Command \"" + script + "\"")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using Process p = Process.Start(psi);
-            string output = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(8000);
-            return (ParseFontBlockMitigation(output), output);
+            var r = ProcessRunner.Run("powershell.exe",
+                "-NoProfile -NonInteractive -Command \"" + script + "\"", 8000);
+            return r.TimedOut ? (null, r.Output) : (ParseFontBlockMitigation(r.Output), r.Output);
         }
         catch { return (null, null); }
     }

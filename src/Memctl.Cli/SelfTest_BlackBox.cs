@@ -40,6 +40,14 @@ public static partial class SelfTest
                     PrivateMB = 8123,
                     WorkingSetMB = 2048
                 },
+                AfterFX = new AeSignals
+                {
+                    Exists = true,
+                    Name = "AfterFX",
+                    CpuPercent = 12.5,
+                    PrivateMB = 8123,
+                    WorkingSetMB = 2048
+                },
                 Procs = new List<ProcEntry> { new ProcEntry { Pid = 1234, Name = "AfterFX" } },
                 Gpu = new GpuSample
                 {
@@ -117,7 +125,89 @@ public static partial class SelfTest
             }
             finally { TryDelete(root2); }
 
-            // 5) AeHealthWatcher：异常退出 / 不重复 / 正常退出
+            // 5) 暂停干预走 Peek 时仍写黑匣子
+            string pauseRoot = NewSelftestRoot();
+            try
+            {
+                Config pauseCfg = new Config { Root = pauseRoot, PrefsDir = pauseRoot };
+                Governor paused = new Governor(pauseCfg, monitor: true, host: "selftest-pause");
+                paused.Peek(new Sample
+                {
+                    System = new Snapshot(),
+                    Ae = AeSignals.Absent,
+                    AfterFX = AeSignals.Absent,
+                    Procs = new List<ProcEntry>(),
+                    Gpu = new GpuSample { Available = false, Source = "test" }
+                });
+                Check("暂停干预的 Peek 仍写黑匣子 S 行",
+                    BlackBox.Tail(pauseCfg, 20).Exists(x => x.StartsWith("S ", StringComparison.Ordinal)));
+            }
+            finally { TryDelete(pauseRoot); }
+
+            // 6) 健康观测只认 AfterFX，不被其它主编辑器掩盖
+            string identityRoot = NewSelftestRoot();
+            try
+            {
+                Config identityCfg = new Config { Root = identityRoot, PrefsDir = identityRoot };
+                AeHealthWatcher identity = new AeHealthWatcher(identityCfg, packIncident: false);
+                Outcome onlyOther = new Outcome
+                {
+                    Phase = Phase.Steady,
+                    Sample = new Sample
+                    {
+                        Ae = new AeSignals { Exists = true, Name = "JianyingPro", PrivateMB = 20000 },
+                        AfterFX = AeSignals.Absent,
+                        Procs = new List<ProcEntry> { new ProcEntry { Pid = 99, Name = "JianyingPro" } }
+                    }
+                };
+                Check("只有其它编辑器运行时不产生 AE 启动事件", identity.Feed(onlyOther).Count == 0);
+
+                Outcome aeRunning = new Outcome
+                {
+                    Phase = Phase.Rendering,
+                    Sample = new Sample
+                    {
+                        Ae = new AeSignals { Exists = true, Name = "AfterFX" },
+                        AfterFX = new AeSignals
+                        {
+                            Exists = true, Name = "AfterFX", ProcessCount = 2,
+                            PrivateMB = 8123, WorkingSetMB = 2048, UptimeSeconds = 60
+                        },
+                        Procs = new List<ProcEntry>
+                        {
+                            new ProcEntry { Pid = 4242, Name = "AfterFX" },
+                            new ProcEntry { Pid = 4243, Name = "AfterFX" }
+                        }
+                    }
+                };
+                identity.Feed(aeRunning);
+                List<HealthEvent> exitWhileOtherRuns = identity.Feed(onlyOther);
+                Check("AE 退出而其它编辑器仍运行时仍产生异常退出事件",
+                    exitWhileOtherRuns.Count(x => x.Kind == HealthEventKind.AbnormalExit) == 1);
+            }
+            finally { TryDelete(identityRoot); }
+
+            // 7) 取证包使用触发时捕获的状态，而不是打包时的新进程状态
+            string snapshotRoot = NewSelftestRoot();
+            try
+            {
+                Config snapshotCfg = new Config { Root = snapshotRoot, PrefsDir = snapshotRoot };
+                snapshotCfg.BlackBox.IncludeAeLog = false;
+                Guard.RecordRunning(snapshotCfg, 4242, "Rendering", 8123, 2048);
+                GuardState captured = Guard.ReadState(snapshotCfg);
+                Guard.RecordRunning(snapshotCfg, 9999, "Launching", 100, 100);
+                string zipPath = BlackBox.PackIncident(snapshotCfg, captured, "selftest");
+                using (System.IO.Compression.ZipArchive za = System.IO.Compression.ZipFile.OpenRead(zipPath))
+                using (StreamReader reader = new StreamReader(za.GetEntry("guard-state.json").Open()))
+                {
+                    GuardState packed = Guard.ParseState(reader.ReadToEnd());
+                    Check("取证包 guard-state 与触发时 PID 一致", packed != null && packed.Pid == 4242,
+                        packed == null ? "无状态" : "PID " + packed.Pid);
+                }
+            }
+            finally { TryDelete(snapshotRoot); }
+
+            // 8) AeHealthWatcher：异常退出 / 不重复 / 正常退出
             string root3 = NewSelftestRoot();
             try
             {
@@ -132,7 +222,12 @@ public static partial class SelfTest
                 Outcome running = new Outcome
                 {
                     Phase = Phase.Rendering,
-                    Sample = new Sample { Ae = new AeSignals { Exists = true, Name = "AfterFX", PrivateMB = 8123, WorkingSetMB = 2048 } }
+                    Sample = new Sample
+                    {
+                        Ae = new AeSignals { Exists = true, Name = "AfterFX", PrivateMB = 8123, WorkingSetMB = 2048 },
+                        AfterFX = new AeSignals { Exists = true, Name = "AfterFX", PrivateMB = 8123, WorkingSetMB = 2048, UptimeSeconds = 60 },
+                        Procs = new List<ProcEntry> { new ProcEntry { Pid = 4242, Name = "AfterFX" } }
+                    }
                 };
                 Outcome absent = new Outcome
                 {
@@ -168,6 +263,7 @@ public static partial class SelfTest
 
                 AeHealthWatcher w2 = new AeHealthWatcher(hcfg, packIncident: false);
                 w2.Feed(running);
+                File.SetLastWriteTimeUtc(prefFile, DateTime.UtcNow.AddSeconds(1));
                 List<HealthEvent> clean = w2.Feed(absent);
                 Check("偏好文件在其后被回写 → 判为正常退出",
                     clean.Exists(x => x.Kind == HealthEventKind.CleanExit) &&

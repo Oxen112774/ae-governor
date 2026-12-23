@@ -283,8 +283,17 @@ public static class Diag
 
     private static int CountAe()
     {
-        try { return System.Diagnostics.Process.GetProcessesByName("AfterFX").Length; }
+        System.Diagnostics.Process[] ps = Array.Empty<System.Diagnostics.Process>();
+        try
+        {
+            ps = System.Diagnostics.Process.GetProcessesByName("AfterFX");
+            return ps.Length;
+        }
         catch { return 0; }
+        finally
+        {
+            foreach (System.Diagnostics.Process p in ps) p.Dispose();
+        }
     }
 
     private static string DescribeAePaths(Config cfg)

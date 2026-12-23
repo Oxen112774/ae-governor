@@ -225,7 +225,8 @@ public static class Protect
 
         ProtectThresholds th = cfg.ProtectCfg ?? new ProtectThresholds();
         Snapshot sys = s.System;
-        bool aeRunning = s.Ae != null && s.Ae.Exists;
+        AeSignals ae = s.AfterFX;
+        bool aeRunning = ae != null && ae.Exists;
         int recommend = Preflight.RecommendFrames(cfg);
         int urgent = Math.Max(2, Math.Min(recommend, 2));
         string others = TopPrivate(s);
@@ -246,7 +247,7 @@ public static class Protect
                 case PressureResource.Commit:
                 {
                     double pct = sys.CommitPct;
-                    double aePrivGB = (s.Ae?.PrivateMB ?? 0) / 1024.0;
+                    double aePrivGB = (ae?.PrivateMB ?? 0) / 1024.0;
                     string aePart = aeRunning ? $"AE 私有 {aePrivGB.ToString("F1", Inv)} GB" : "AE 未运行";
                     if (critical)
                     {

@@ -45,9 +45,9 @@ public static partial class SelfTest
 
         var dups = EnvCheck.FindDuplicatePlugins(new[]
         {
-            @"D:\AE\Plug-ins\a\X.aex",
-            @"D:\AE\Plug-ins\b\x.AEX",
-            @"D:\AE\Plug-ins\a\Y.aex"
+            Path.Combine("root", "a", "X.aex"),
+            Path.Combine("root", "b", "x.AEX"),
+            Path.Combine("root", "a", "Y.aex")
         });
         Check("重复插件：同名不分大小写命中一组", dups.Count == 1 && dups[0].Paths.Count == 2, dups.Count + " 组");
 

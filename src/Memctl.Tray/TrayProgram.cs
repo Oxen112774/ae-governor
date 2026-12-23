@@ -79,6 +79,8 @@ internal sealed class TrayContext : ApplicationContext
     private readonly Dictionary<Phase, Icon> _icons = new();
 
     private readonly object _gate = new object();
+    private readonly object _actionGate = new object();
+    private int _manualActionBusy;
     private Outcome _last;
     private string _error;
     private Phase _lastPhase = Phase.Idle;
@@ -98,6 +100,7 @@ internal sealed class TrayContext : ApplicationContext
 
     /// <summary>待发气泡。采样线程只入队，UI 线程负责真正弹出来（每次刷新弹一条）。</summary>
     private readonly ConcurrentQueue<(string Title, string Text, ToolTipIcon Icon)> _balloons = new();
+    private readonly ConcurrentQueue<Action> _uiActions = new();
 
     public TrayContext(bool openPanelNow)
     {
@@ -274,7 +277,7 @@ internal sealed class TrayContext : ApplicationContext
             try
             {
                 // 暂停时只巡检不动手，数字仍然是活的
-                o = _paused ? _gov.Peek() : _gov.Tick();
+                o = _paused ? _gov.Peek() : TickWithGate();
                 lock (_gate)
                 {
                     _last = o;
@@ -293,6 +296,11 @@ internal sealed class TrayContext : ApplicationContext
 
             for (int i = 0; i < 4 && _running; i++) Thread.Sleep(500);
         }
+    }
+
+    private Outcome TickWithGate()
+    {
+        lock (_actionGate) return _gov.Tick();
     }
 
     /// <summary>
@@ -317,6 +325,8 @@ internal sealed class TrayContext : ApplicationContext
         Log.Write(_cfg.LogPath, "tray 气泡：" + title);
     }
 
+    private void PostUi(Action action) => _uiActions.Enqueue(action);
+
     /// <summary>在 UI 线程把待发气泡弹出去。没有待发内容时什么也不做。</summary>
     private void FlushBalloon()
     {
@@ -339,6 +349,11 @@ internal sealed class TrayContext : ApplicationContext
 
     private void Refresh()
     {
+        while (_uiActions.TryDequeue(out Action action))
+        {
+            try { action(); }
+            catch (Exception ex) { Log.Write(_cfg.LogPath, "tray UI 回调异常：" + ex.Message); }
+        }
         FlushBalloon();
 
         // 别的进程举过"打开面板"的牌子。放在这个 UI 线程定时器里消费，
@@ -522,42 +537,75 @@ internal sealed class TrayContext : ApplicationContext
 
     private void TrimNow()
     {
-        try
+        if (Interlocked.CompareExchange(ref _manualActionBusy, 1, 0) != 0)
         {
-            Sample s = new Sampler().Collect(_cfg);
-            ActionResult r = new Executor().TrimAll(s, _cfg, false);
-            Snapshot after = Snapshot.Sample();
-            string msg = r.TrimmedCount == 0
-                ? "没有可回收的进程。"
-                : $"回收 {r.TrimmedCount} 个进程，可用 {s.System.AvailGB:F2} → {after.AvailGB:F2} GB。";
-            _icon.ShowBalloonTip(3000, "回收完成", msg, ToolTipIcon.Info);
-            Log.Write(_cfg.LogPath, "tray trim " + msg);
+            QueueBalloon("操作进行中", "请等当前手动操作完成后再试。", ToolTipIcon.Info);
+            return;
         }
-        catch (Exception ex)
+        ThreadPool.QueueUserWorkItem(_ =>
         {
-            _icon.ShowBalloonTip(3000, "回收失败", ex.Message, ToolTipIcon.Error);
-        }
+            string title = "回收完成";
+            string msg;
+            ToolTipIcon icon = ToolTipIcon.Info;
+            try
+            {
+                Sample s;
+                ActionResult r;
+                lock (_actionGate)
+                {
+                    s = new Sampler().Collect(_cfg);
+                    r = new Executor().TrimAll(s, _cfg, false);
+                }
+                Snapshot after = Snapshot.Sample();
+                msg = r.TrimmedCount == 0
+                    ? "没有可回收的进程。"
+                    : $"回收 {r.TrimmedCount} 个进程，可用 {s.System.AvailGB:F2} → {after.AvailGB:F2} GB。";
+                Log.Write(_cfg.LogPath, "tray trim " + msg);
+            }
+            catch (Exception ex)
+            {
+                title = "回收失败";
+                msg = ex.Message;
+                icon = ToolTipIcon.Error;
+            }
+            finally { Interlocked.Exchange(ref _manualActionBusy, 0); }
+            QueueBalloon(title, msg, icon);
+        });
     }
 
     private void RunPreflight()
     {
-        try
+        if (Interlocked.CompareExchange(ref _manualActionBusy, 1, 0) != 0)
         {
-            Sample s = new Sampler().Collect(_cfg);
-            List<ActionRecord> list = Preflight.Check(_cfg, s, s.Ae, AEPrefs.Find(_cfg));
-            bool blocking = list.Any(x => x.Blocking);
-
-            string body = string.Join(Environment.NewLine,
-                list.Take(6).Select(x => (x.Blocking ? "[阻断] " : "[提示] ") + x.Reason));
-            if (list.Count > 6) body += Environment.NewLine + $"… 另有 {list.Count - 6} 条";
-
-            MessageBox.Show(body, blocking ? "预检：有阻断项" : "预检：可以开渲",
-                MessageBoxButtons.OK, blocking ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            QueueBalloon("操作进行中", "请等当前手动操作完成后再试。", ToolTipIcon.Info);
+            return;
         }
-        catch (Exception ex)
+        ThreadPool.QueueUserWorkItem(_ =>
         {
-            MessageBox.Show(ex.Message, "预检失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+            string body;
+            bool blocking = false;
+            bool failed = false;
+            try
+            {
+                Sample s = new Sampler().Collect(_cfg);
+                List<ActionRecord> list = Preflight.Check(_cfg, s, s.AfterFX, AEPrefs.Find(_cfg));
+                blocking = list.Any(x => x.Blocking);
+                body = string.Join(Environment.NewLine,
+                    list.Take(6).Select(x => (x.Blocking ? "[阻断] " : "[提示] ") + x.Reason));
+                if (list.Count > 6) body += Environment.NewLine + $"… 另有 {list.Count - 6} 条";
+            }
+            catch (Exception ex)
+            {
+                body = ex.Message;
+                failed = true;
+            }
+            finally { Interlocked.Exchange(ref _manualActionBusy, 0); }
+
+            PostUi(() => MessageBox.Show(body,
+                failed ? "预检失败" : blocking ? "预检：有阻断项" : "预检：可以开渲",
+                MessageBoxButtons.OK,
+                failed || blocking ? MessageBoxIcon.Warning : MessageBoxIcon.Information));
+        });
     }
 
     private void SetIntent(Intent intent)
@@ -584,39 +632,32 @@ internal sealed class TrayContext : ApplicationContext
         string args = already
             ? "/Delete /TN memctl /F"
             : $"/Create /TN memctl /TR \"{exe}\" /SC ONLOGON /RL LIMITED /F";
+        _autoStart.Enabled = false;
 
-        try
+        ThreadPool.QueueUserWorkItem(_ =>
         {
-            ProcessStartInfo psi = new ProcessStartInfo("schtasks.exe", args)
+            string error = null;
+            try
             {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using Process p = Process.Start(psi);
-            string output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-            p.WaitForExit(10000);
+                var r = ProcessRunner.Run("schtasks.exe", args, 10000);
+                if (r.ExitCode != 0) error = r.Output.Trim();
+            }
+            catch (Exception ex) { error = ex.Message; }
 
-            if (p.HasExited && p.ExitCode == 0)
+            PostUi(() =>
             {
-                _cfg.Saved.AutostartApplied = !already;
-                _cfg.Save();
+                _autoStart.Enabled = true;
+                if (error == null)
+                {
+                    _cfg.Saved.AutostartApplied = !already;
+                    _cfg.Save();
+                }
                 _autoStart.Checked = _cfg.Saved.AutostartApplied;
-            }
-            else
-            {
-                // 状态没变，菜单勾选也保持原样
-                _autoStart.Checked = already;
-                MessageBox.Show("修改自启失败：\r\n" + output.Trim(),
-                    "memctl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-        catch (Exception ex)
-        {
-            _autoStart.Checked = already;
-            MessageBox.Show("修改自启失败：" + ex.Message, "memctl", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+                if (error != null)
+                    MessageBox.Show("修改自启失败：\r\n" + error,
+                        "memctl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            });
+        });
     }
 
     private void OpenLog()
@@ -652,6 +693,7 @@ internal sealed class TrayContext : ApplicationContext
         try { _showEvent?.Dispose(); } catch { }
         _icon.Visible = false;
         _icon.Dispose();
+        foreach (Icon icon in _icons.Values) icon.Dispose();
         ExitThread();
     }
 
@@ -677,8 +719,16 @@ internal sealed class TrayContext : ApplicationContext
             g.DrawEllipse(p, 2, 2, 12, 12);
         }
         IntPtr h = bmp.GetHicon();
-        try { return Icon.FromHandle(h); }
-        finally { bmp.Dispose(); }
+        try
+        {
+            using Icon fromHandle = Icon.FromHandle(h);
+            return (Icon)fromHandle.Clone();
+        }
+        finally
+        {
+            Native.DestroyIcon(h);
+            bmp.Dispose();
+        }
     }
 
     private static string Clip(string s, int max)
@@ -880,6 +930,18 @@ internal sealed class StatusForm : Form
             "可用" => Color.FromArgb(20, 120, 60),
             _ => Color.FromArgb(20, 90, 140)
         };
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _timer?.Dispose();
+            _live?.Font?.Dispose();
+            _budget?.Font?.Dispose();
+            Font?.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private static (string, Color) PhaseOf(Phase p) => p switch

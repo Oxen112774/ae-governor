@@ -32,6 +32,7 @@ public sealed class AeHealthWatcher
 {
     private readonly Config _cfg;
     private readonly bool _packIncident;
+    private readonly PhaseMachine _aePhase;
 
     /// <summary>上一轮 AE 是否在运行，用来捕捉"从有到无"这个边沿。</summary>
     private bool _aeWasRunning;
@@ -53,6 +54,7 @@ public sealed class AeHealthWatcher
     {
         _cfg = cfg;
         _packIncident = packIncident;
+        _aePhase = new PhaseMachine(cfg.Phase);
     }
 
     public bool AeWasRunning => _aeWasRunning;
@@ -64,12 +66,13 @@ public sealed class AeHealthWatcher
     public List<HealthEvent> Feed(Outcome o)
     {
         List<HealthEvent> events = new List<HealthEvent>();
-        AeSignals ae = o?.Sample?.Ae;
+        AeSignals ae = o?.Sample?.AfterFX;
         bool running = ae != null && ae.Exists;
 
         if (running)
         {
-            int pid = FirstAePid();
+            IntPtr hwnd = FindAeWindow(o.Sample, out int pid);
+            _aePhase.Update(ae, out _);
             if (!_aeWasRunning)
             {
                 BlackBox.Event(_cfg, "ae-start", pid > 0 ? "pid=" + pid : "");
@@ -79,22 +82,27 @@ public sealed class AeHealthWatcher
 
             if (pid > 0)
             {
-                string phase = o.Phase.ToString();
+                string phase = _aePhase.Current.ToString();
                 if (pid != _healthPid ||
                     !string.Equals(phase, _healthPhase, StringComparison.Ordinal) ||
                     (DateTime.UtcNow - _healthAt).TotalSeconds >= 15)
                 {
-                    Guard.RecordRunning(_cfg, pid, phase, ae.PrivateMB, ae.WorkingSetMB);
-                    _healthPid = pid;
-                    _healthPhase = phase;
-                    _healthAt = DateTime.UtcNow;
+                    if (Guard.RecordRunning(_cfg, pid, phase, ae.PrivateMB, ae.WorkingSetMB))
+                    {
+                        _healthPid = pid;
+                        _healthPhase = phase;
+                        _healthAt = DateTime.UtcNow;
+                    }
                 }
 
-                if (_aeHwnd == IntPtr.Zero || _aeHwndPid != pid)
+                // 同 PID 也会销毁并重建主窗口；身份变化必须重新计三次，不能跨进程/窗口累计。
+                if (_aeHwndPid != pid || _aeHwnd != hwnd)
                 {
-                    _aeHwnd = Native.FindMainWindow(pid);
-                    _aeHwndPid = pid;
+                    _hung.Feed(false);
+                    _hungAlerted = false;
                 }
+                _aeHwnd = hwnd;
+                _aeHwndPid = pid;
 
                 bool hung = Native.IsWindowHung(_aeHwnd);
                 _hungNow = hung;
@@ -160,19 +168,21 @@ public sealed class AeHealthWatcher
         return events;
     }
 
-    private static int FirstAePid()
+    private static IntPtr FindAeWindow(Sample sample, out int pid)
     {
-        System.Diagnostics.Process[] ps = Array.Empty<System.Diagnostics.Process>();
-        try
+        pid = 0;
+        IntPtr found = IntPtr.Zero;
+        foreach (ProcEntry p in sample?.Procs ?? new List<ProcEntry>())
         {
-            ps = System.Diagnostics.Process.GetProcessesByName("AfterFX");
-            return ps.Length > 0 ? ps[0].Id : 0;
+            if (p == null || !string.Equals(p.Name, "AfterFX", StringComparison.OrdinalIgnoreCase)) continue;
+            if (pid == 0) pid = p.Pid;
+            IntPtr hwnd = Native.FindMainWindow(p.Pid);
+            if (hwnd == IntPtr.Zero) continue;
+            pid = p.Pid;
+            found = hwnd;
+            break;
         }
-        catch { return 0; }
-        finally
-        {
-            foreach (var p in ps) p.Dispose();
-        }
+        return found;
     }
 
     /// <summary>

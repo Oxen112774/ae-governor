@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using memctl.Core;
 using memctl.Probe;
 
@@ -302,7 +303,7 @@ public static partial class SelfTest
         Config overrideCfg = new Config { PrefsDir = Path.GetTempPath() };
         PathChoice chosen = overrideCfg.ResolvePrefsRoot();
         Check("偏好覆盖有效时优先采用",
-            chosen.Usable && string.Equals(chosen.Path, Path.GetTempPath().TrimEnd('\\'),
+            chosen.Usable && string.Equals(chosen.Path, Path.GetTempPath().TrimEnd('\\', '/'),
                 StringComparison.OrdinalIgnoreCase), chosen.Source);
 
         Console.WriteLine();
@@ -339,8 +340,9 @@ public static partial class SelfTest
         RunEnvCheckTests();
         RunBlackBoxTests();
         RunProtectTests();
+        RunProcessTests();
 
-        // v1.1.0：版本与默认工作根
+        // 版本与默认工作根
         string asmVer = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3);
         Check("版本号可读取（version / diag 用）", !string.IsNullOrWhiteSpace(asmVer), "实际 " + asmVer);
         var cfgRoot = new memctl.Config();
@@ -355,5 +357,89 @@ public static partial class SelfTest
         Console.WriteLine($"通过 {_pass}，失败 {_fail}");
         Console.WriteLine();
         return _fail == 0 ? 0 : 1;
+    }
+
+    private static void RunProcessTests()
+    {
+        Console.WriteLine();
+        Console.WriteLine("外部命令超时与管道");
+
+        string normalExe = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh";
+        string normalArgs = OperatingSystem.IsWindows() ? "/c echo memctl-ok" : "-c \"printf memctl-ok\"";
+        var normal = ProcessRunner.Run(normalExe, normalArgs, 5000);
+        Check("外部命令正常退出且读回标准输出",
+            normal.ExitCode == 0 && !normal.TimedOut && normal.Output.Contains("memctl-ok"), normal.Output.Trim());
+
+        string exe = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/sh";
+        string args = OperatingSystem.IsWindows()
+            ? "-NoProfile -NonInteractive -Command \"1..5000 | ForEach-Object { [Console]::Error.WriteLine('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx') }; Start-Sleep -Seconds 30\""
+            : "-c \"i=0; while [ $i -lt 5000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; sleep 30\"";
+        Stopwatch sw = Stopwatch.StartNew();
+        var stuck = ProcessRunner.Run(exe, args, 300);
+        sw.Stop();
+        Check("标准错误洪泛且不退出的命令会限时终止",
+            stuck.TimedOut && stuck.ExitCode == -1 && sw.Elapsed.TotalSeconds < 12,
+            $"退出码 {stuck.ExitCode} · {sw.Elapsed.TotalSeconds:F1} 秒");
+
+        string orphanArgs = OperatingSystem.IsWindows()
+            ? "/c \"start /b ping -n 8 127.0.0.1 >nul & exit /b 0\""
+            : "-c \"sleep 8 & exit 0\"";
+        Stopwatch orphanWatch = Stopwatch.StartNew();
+        var orphanPipe = ProcessRunner.Run(normalExe, orphanArgs, 300);
+        orphanWatch.Stop();
+        Check("父进程退出后继承管道的子进程也不造成无限等待",
+            orphanPipe.TimedOut && orphanPipe.ExitCode == -1 && orphanWatch.Elapsed.TotalSeconds < 12,
+            $"退出码 {orphanPipe.ExitCode} · {orphanWatch.Elapsed.TotalSeconds:F1} 秒");
+
+        string root = NewSelftestRoot();
+        string outside = NewSelftestRoot();
+        string link = Path.Combine(root, "linked");
+        string sentinel = Path.Combine(outside, "do-not-scan.txt");
+        File.WriteAllText(Path.Combine(root, "local.txt"), "local");
+        File.WriteAllText(sentinel, "outside");
+        bool linked = false;
+        try
+        {
+            try { Directory.CreateSymbolicLink(link, outside); linked = true; }
+            catch
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    var mklink = ProcessRunner.Run("cmd.exe", $"/c mklink /J \"{link}\" \"{outside}\"", 5000);
+                    linked = mklink.ExitCode == 0;
+                }
+            }
+            if (linked)
+            {
+                List<string> files = SafeFileEnumerator.Files(root).ToList();
+                Check("递归扫描不穿越目录联接或符号链接",
+                    files.Contains(Path.Combine(root, "local.txt")) && !files.Contains(sentinel));
+                Check("只读可显式跟随根联接，删除场景默认拒绝根联接",
+                    !SafeFileEnumerator.Files(link).Any() &&
+                    SafeFileEnumerator.Files(link, allowReparseRoot: true)
+                        .Any(f => Path.GetFileName(f) == "do-not-scan.txt"));
+            }
+            else
+            {
+                Console.WriteLine("  SKIP  当前环境不能创建目录联接，跳过越界扫描测试");
+            }
+        }
+        finally
+        {
+            try { if (linked && Directory.Exists(link)) Directory.Delete(link); } catch { }
+            TryDelete(root);
+            TryDelete(outside);
+        }
+
+        string probeRoot = NewSelftestRoot();
+        try
+        {
+            string oldProbe = Path.Combine(probeRoot, ".memctl-write-test");
+            File.WriteAllText(oldProbe, "keep");
+            bool writable = AePaths.CanWrite(probeRoot);
+            Check("写权限探测不覆盖或删除既有同名文件",
+                writable && File.Exists(oldProbe) && File.ReadAllText(oldProbe) == "keep");
+        }
+        finally { TryDelete(probeRoot); }
     }
 }

@@ -120,19 +120,8 @@ public static class Reg
     {
         try
         {
-            ProcessStartInfo psi = new ProcessStartInfo(exe, args)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            using Process p = Process.Start(psi);
-            string o = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-            p.WaitForExit(15000);
-            return o;
+            var r = ProcessRunner.Run(exe, args, 15000);
+            return r.Output;
         }
         catch { return ""; }
     }
@@ -467,13 +456,18 @@ public static class AePaths
     /// <summary>真写一次再删掉。只看 ACL 会误判只读介质和权限继承。</summary>
     public static bool CanWrite(string dir)
     {
+        string probe = null;
         try
         {
-            string probe = Path.Combine(dir, ".memctl-write-test");
-            File.WriteAllText(probe, "x");
-            File.Delete(probe);
+            probe = Path.Combine(dir, ".memctl-write-test-" + Guid.NewGuid().ToString("N"));
+            using (FileStream fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                fs.WriteByte((byte)'x');
             return true;
         }
         catch { return false; }
+        finally
+        {
+            try { if (probe != null && File.Exists(probe)) File.Delete(probe); } catch { }
+        }
     }
 }

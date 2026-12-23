@@ -123,12 +123,15 @@ public sealed class Config
     {
         note = null;
         const string preferred = @"E:\var";
-        bool usable;
+        bool usable = false;
         try
         {
             // E 盘存在时保持老行为：自动创建 E:\var；盘不存在时 CreateDirectory 会失败 → 回退。
-            Directory.CreateDirectory(preferred);
-            usable = AePaths.CanWrite(preferred);
+            if (OperatingSystem.IsWindows())
+            {
+                Directory.CreateDirectory(preferred);
+                usable = AePaths.CanWrite(preferred);
+            }
         }
         catch { usable = false; }
 
@@ -399,15 +402,23 @@ public sealed class Config
             : Path.Combine(root, "tool", "memctl.json");
 
         Config cfg = null;
+        bool invalidExisting = false;
         try
         {
-            if (File.Exists(probe)) cfg = Parse(File.ReadAllText(probe));
+            if (File.Exists(probe))
+            {
+                cfg = Parse(File.ReadAllText(probe));
+                invalidExisting = cfg == null;
+            }
         }
-        catch { }
+        catch { invalidExisting = true; }
 
         cfg ??= new Config();
         if (!string.IsNullOrWhiteSpace(root)) cfg.Root = root;
-        cfg.Save();
+        if (invalidExisting)
+            Log.Write(cfg.LogPath, "配置文件读取或解析失败，本次使用默认配置且保留原文件：" + probe);
+        else
+            cfg.Save();
         return cfg;
     }
 
@@ -416,7 +427,7 @@ public sealed class Config
         try
         {
             Directory.CreateDirectory(ToolDir);
-            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
+            AtomicFiles.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
         }
         catch { }
     }

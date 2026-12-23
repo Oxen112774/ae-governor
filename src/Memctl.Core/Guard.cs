@@ -60,6 +60,8 @@ public sealed class GuardReport
     public string AeVersion;
     public string PrefsPath;
     public string VersionDir;
+    public string SupportFiles;
+    public double CacheFreeGB = -1;
     public bool AeRunning;
     public readonly List<GuardItem> Items = new();
 
@@ -313,8 +315,17 @@ public static class Guard
 
     public static bool IsAeRunning()
     {
-        try { return Process.GetProcessesByName("AfterFX").Length > 0; }
+        Process[] ps = Array.Empty<Process>();
+        try
+        {
+            ps = Process.GetProcessesByName("AfterFX");
+            return ps.Length > 0;
+        }
         catch { return false; }
+        finally
+        {
+            foreach (Process p in ps) p.Dispose();
+        }
     }
 
     public static GuardReport Run(Config cfg)
@@ -586,8 +597,7 @@ public static class Guard
         FileInfo[] files;
         try
         {
-            DirectoryInfo di = new DirectoryInfo(dir);
-            files = di.GetFiles("*", SearchOption.AllDirectories);
+            files = SafeFileEnumerator.Files(dir, allowReparseRoot: true).Select(f => new FileInfo(f)).ToArray();
         }
         catch
         {
@@ -973,7 +983,7 @@ public static class Guard
     /// 记下"这一刻我看到的 AE"。托盘每轮采样都会调一次，所以写失败的代价只是丢了
     /// 一次诊断基线——这就是这里把异常全部吞掉的原因。
     /// </summary>
-    public static void RecordRunning(Config cfg, int pid, string phase, double privateMB, double workingSetMB)
+    public static bool RecordRunning(Config cfg, int pid, string phase, double privateMB, double workingSetMB)
     {
         try
         {
@@ -987,9 +997,10 @@ public static class Guard
                 Graceful = false
             };
             if (!string.IsNullOrEmpty(cfg.ToolDir)) Directory.CreateDirectory(cfg.ToolDir);
-            File.WriteAllText(cfg.GuardStatePath, SerializeState(s));
+            AtomicFiles.WriteAllText(cfg.GuardStatePath, SerializeState(s));
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
 
     // ── 小工具 ────────────────────────────────────────────────────
@@ -1019,21 +1030,8 @@ public static class Guard
         catch { return null; }
     }
 
-    private static IEnumerable<string> Enumerate(string dir)
-    {
-        Stack<string> stack = new Stack<string>();
-        stack.Push(dir);
-        while (stack.Count > 0)
-        {
-            string cur = stack.Pop();
-            string[] files = Array.Empty<string>();
-            string[] subs = Array.Empty<string>();
-            try { files = Directory.GetFiles(cur); } catch { }
-            try { subs = Directory.GetDirectories(cur); } catch { }
-            foreach (string f in files) yield return f;
-            foreach (string s in subs) stack.Push(s);
-        }
-    }
+    private static IEnumerable<string> Enumerate(string dir) =>
+        SafeFileEnumerator.Files(dir, allowReparseRoot: true);
 
     /// <summary>只读日志尾部：崩溃信息总在最后，读整个几 MB 的日志没有意义。</summary>
     private static string ReadTail(string path, int maxBytes)

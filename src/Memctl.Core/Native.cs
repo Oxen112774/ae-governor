@@ -132,6 +132,9 @@ public static class Native
     [DllImport("user32.dll")]
     private static extern bool IsHungAppWindow(IntPtr hWnd);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DestroyIcon(IntPtr hIcon);
+
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
 
@@ -307,6 +310,7 @@ public static class Native
     /// <summary>尝试拿到监视器句柄权限（SeDebug / SeIncreaseQuota），拿不到也不致命。</summary>
     public static void EnablePrivileges()
     {
+        if (!OperatingSystem.IsWindows()) return;
         IntPtr token;
         if (!OpenProcessToken(new IntPtr(-1), 0x0020 | 0x0008, out token)) return;
         try
