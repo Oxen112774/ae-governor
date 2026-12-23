@@ -343,7 +343,7 @@ public static partial class SelfTest
         // v1.1.0：版本与默认工作根
         string asmVer = System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3);
         Check("版本号可读取（version / diag 用）", !string.IsNullOrWhiteSpace(asmVer), "实际 " + asmVer);
-        var cfgRoot = new memctl.Core.Config();
+        var cfgRoot = new memctl.Config();
         bool rootOk = memctl.Core.AePaths.CanWrite(cfgRoot.Root);
         Check("默认工作根存在且可写，或已自动回退", rootOk,
             rootOk ? "实际 " + cfgRoot.Root : "不可写：" + cfgRoot.Root + " · " + cfgRoot.RootNote);
