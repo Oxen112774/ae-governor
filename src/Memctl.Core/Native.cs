@@ -6,7 +6,9 @@ namespace memctl;
 public static class Native
 {
     public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint PROCESS_SET_QUOTA = 0x0100;
+    public const uint SYNCHRONIZE = 0x00100000;
     public const uint PROCESS_SET_INFORMATION = 0x0200;
 
     public const int ProcessMemoryPriority = 0;
@@ -94,6 +96,29 @@ public static class Native
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint exitCode);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint milliseconds);
+
+    /// <summary>
+    /// 读已持有句柄的进程退出码。句柄必须在进程存活时打开并一直留着：
+    /// 进程一旦消失就再也 OpenProcess 不到了，届时补 0 会把崩溃伪装成正常退出。
+    /// 仍存活或读取失败都返回 false，绝不返回伪造的 0。
+    /// </summary>
+    public static bool TryGetExitedProcessCode(IntPtr handle, out int exitCode, out bool stillRunning)
+    {
+        exitCode = 0;
+        stillRunning = false;
+        if (handle == IntPtr.Zero) return false;
+        uint wait = WaitForSingleObject(handle, 0);
+        if (wait == 0x00000102) { stillRunning = true; return false; }
+        if (wait != 0 || !GetExitCodeProcess(handle, out uint raw)) return false;
+        exitCode = unchecked((int)raw);
+        return true;
+    }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref MEMORY_PRIORITY_INFO info, int cb);

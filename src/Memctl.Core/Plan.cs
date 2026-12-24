@@ -187,7 +187,8 @@ public static class Plan
         try
         {
             using FileStream fs = File.OpenRead(path);
-            if (fs.Length > maxBytes) return (hits, false, fs.Length);
+            if (fs.Length > maxBytes)
+                throw new InvalidDataException($"文件 {fs.Length} 字节，超过扫描上限 {maxBytes} 字节；未执行扫描。");
 
             if (fs.Length > 2)
             {
@@ -199,18 +200,19 @@ public static class Plan
 
             if (compressed)
             {
+                // 只限制压缩后的大小不够：几十 KB 的 gzip 能解出几个 GB。
                 using GZipStream gz = new GZipStream(fs, CompressionMode.Decompress);
-                using MemoryStream ms = new MemoryStream();
-                gz.CopyTo(ms);
-                buf = ms.ToArray();
+                buf = ReadBounded(gz, maxBytes, "AEP 解压后");
             }
             else
             {
-                using MemoryStream ms = new MemoryStream();
-                fs.CopyTo(ms);
-                buf = ms.ToArray();
+                buf = ReadBounded(fs, maxBytes, "AEP 文件");
             }
             size = buf.Length;
+        }
+        catch (InvalidDataException)
+        {
+            throw;
         }
         catch
         {
@@ -226,6 +228,25 @@ public static class Plan
 
         hits.Sort((a, b) => b.count.CompareTo(a.count));
         return (hits, compressed, size);
+    }
+
+    /// <summary>边读边计数，超过上限立刻停止并抛错——不把内存交给一个未知大小的输入。</summary>
+    private static byte[] ReadBounded(Stream input, long maxBytes, string label)
+    {
+        if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
+
+        using MemoryStream ms = new MemoryStream();
+        byte[] buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+                throw new InvalidDataException($"{label}超过扫描上限 {maxBytes} 字节；已停止读取，未执行特征扫描。");
+            ms.Write(buffer, 0, read);
+        }
+        return ms.ToArray();
     }
 
     private static int CountAscii(byte[] data, string needle) =>

@@ -38,7 +38,11 @@ public static class EnvCheck
         try { items.Add(CheckPagefile(s)); }
         catch (Exception ex) { items.Add(Item(GuardLevel.Info, "页文件", "无法判定：" + ex.Message, "读取失败不影响其它检查。")); }
 
-        // 2) 磁盘缓存空间
+        // 2) 系统调整的回退记录：信息不足时明确说出来，绝不猜原值
+        try { items.AddRange(CheckRollbackRecords(cfg)); }
+        catch (Exception ex) { items.Add(Item(GuardLevel.Info, "回退记录", "无法判定：" + ex.Message, null)); }
+
+        // 3) 磁盘缓存空间
         try
         {
             string cacheDir = prefs?.Get("Disk Cache Controls", "Folder 7");
@@ -476,6 +480,52 @@ public static class EnvCheck
     }
 
     // ── 小工具 ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// 检查系统调整留下的回退记录。这里只判断"记录够不够还原"，
+    /// 不碰注册表也不跑 CIM：体检必须是只读的，改系统只走 apply / undo。
+    /// </summary>
+    public static List<GuardItem> CheckRollbackRecords(Config cfg)
+    {
+        List<GuardItem> items = new List<GuardItem>();
+        SavedState saved = cfg?.Saved;
+        if (saved == null) return items;
+
+        bool hasLegacyTemp = !saved.TempSnapshotComplete &&
+                             (saved.TempApplied || saved.TempOriginal != null || saved.TmpOriginal != null);
+        if (hasLegacyTemp)
+        {
+            bool bothValues = saved.TempOriginal != null && saved.TmpOriginal != null;
+            items.Add(Item(GuardLevel.Warn, "TEMP/TMP 回退记录",
+                (saved.TempApplied
+                    ? "旧版调整仍标记为已应用；"
+                    : "旧版记录仍留着，可能上次 undo 失败或改完后残留；") +
+                (bothValues ? "只有两个字符串，没有记录值是否存在及 REG 类型" : "还缺 TEMP 或 TMP 的原值"),
+                "旧记录类型未知，undo 不再猜成 REG_EXPAND_SZ。请先在 系统属性 → 环境变量 里人工核对；再次 apply 只有在当前值与旧记录完全一致时才会补全快照，否则直接拒绝并保留线索。"));
+        }
+
+        if (saved.PagefileBackup != null && !saved.PagefileBackup.IsValid())
+        {
+            items.Add(Item(GuardLevel.Warn, "页文件回退记录", "快照缺少自动管理开关或固定项内容",
+                "不要再 apply，也不要手动删除这份配置；请在 系统属性 → 虚拟内存 里人工核对。"));
+        }
+        else if (saved.PagefileRestorePending && saved.PagefileBackup != null)
+        {
+            items.Add(Item(GuardLevel.Warn, "页文件回退记录", "上次 undo 已开始但没确认完成，系统可能只恢复了一部分固定项",
+                "不要再次 apply。重试 memctl undo --pagefile；快照会一直保留到完整恢复成功。"));
+        }
+        else if ((saved.PagefileApplied || saved.PagefileOriginal != null) && saved.PagefileBackup == null)
+        {
+            items.Add(Item(GuardLevel.Warn, "页文件回退记录", "旧版只有路径记录，缺自动管理开关、全部固定项及其大小",
+                "无法安全自动撤销，也不会再 apply 覆盖线索。工具不会删除全部页文件或擅自切回自动管理；请按修改前的记录人工恢复。"));
+        }
+        else if (!saved.PagefileApplied && saved.PagefileBackup != null)
+        {
+            items.Add(Item(GuardLevel.Warn, "页文件回退记录", "存在快照但操作没标记完成，上次 apply 可能失败或中断",
+                "若上次输出是失败，执行 memctl undo --pagefile 按快照恢复；恢复成功才会清掉这份记录。"));
+        }
+        return items;
+    }
 
     private static GuardItem Item(GuardLevel level, string title, string actual, string advice) =>
         new GuardItem { Level = level, Title = title, Actual = actual, Advice = advice };

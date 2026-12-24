@@ -30,6 +30,139 @@ public static partial class SelfTest
         var lowDisk = EnvCheck.JudgePagefile(new[] { @"C:\pagefile.sys 32768 65536" }, false, total, 48 * GB, 5, false);
         Check("页文件所在盘剩 5 GB → 警告", lowDisk.Level == GuardLevel.Warn && lowDisk.Actual.Contains("没法再长"), lowDisk.Actual);
 
+        SavedState tempSaved = new SavedState
+        {
+            TempSnapshotComplete = true,
+            TempOriginal = @"C:\Users\A B\Temp",
+            TempOriginalExists = true,
+            TempOriginalType = "REG_SZ",
+            TmpOriginalExists = false
+        };
+        var tempPlan = memctl.Program.BuildTempRestorePlan(tempSaved);
+        Check("TEMP/TMP 按各自原值与类型恢复，带空格路径不丢",
+            tempPlan[0].Value == tempSaved.TempOriginal && tempPlan[0].Type == "REG_SZ" &&
+            tempPlan[1].Name == "TMP" && tempPlan[1].Known && !tempPlan[1].Exists);
+
+        var legacyTempPlan = memctl.Program.BuildTempRestorePlan(new SavedState { TempOriginal = @"C:\Temp" });
+        Check("旧记录只有字符串时两项都拒绝自动恢复，不猜 REG 类型",
+            !legacyTempPlan[0].Known && !legacyTempPlan[1].Known &&
+            legacyTempPlan[0].Value == @"C:\Temp" && legacyTempPlan[0].Type == null);
+
+        var parsedTemp = memctl.Program.ParseEnvironmentValue("TEMP", 0,
+            "\r\nHKEY_CURRENT_USER\\Environment\r\n    TEMP    REG_SZ    C:\\Users\\A B\\Temp\r\n");
+        var missingTmp = memctl.Program.ParseEnvironmentValue("TMP", 1,
+            "ERROR: The system was unable to find the specified registry key or value.");
+        var emptyTemp = memctl.Program.ParseEnvironmentValue("TEMP", 0, "    TEMP    REG_SZ");
+        Check("注册表原值解析保留空格路径，并区分缺失与空字符串",
+            parsedTemp.Exists && parsedTemp.Value == @"C:\Users\A B\Temp" && parsedTemp.Type == "REG_SZ" &&
+            missingTmp.Known && !missingTmp.Exists && emptyTemp.Exists && emptyTemp.Value == "");
+
+        SavedState legacyMigration = new SavedState { TempOriginal = @"C:\Before", TmpOriginal = @"D:\Before" };
+        var currentTemp = new memctl.Program.EnvironmentValueState { Exists = true, Value = @"C:\Before" };
+        var currentTmp = new memctl.Program.EnvironmentValueState { Exists = true, Value = @"D:\Before" };
+        Check("旧 TEMP/TMP 只有与当前值完全一致时才允许补全迁移",
+            memctl.Program.CanMigrateLegacyTemp(legacyMigration, currentTemp, currentTmp));
+        currentTmp.Value = @"E:\memctl";
+        Check("旧 undo 失败导致值不一致时拒绝覆盖原记录",
+            !memctl.Program.CanMigrateLegacyTemp(legacyMigration, currentTemp, currentTmp));
+
+        PagefileBackup pf = new PagefileBackup
+        {
+            AutomaticManaged = false,
+            Settings = new List<PagefileSettingBackup>
+            {
+                new PagefileSettingBackup { Name = @"C:\pagefile.sys", InitialSize = 1024, MaximumSize = 2048 },
+                new PagefileSettingBackup { Name = @"D:\pagefile.sys", InitialSize = 4096, MaximumSize = 4096 }
+            }
+        };
+        string pfRestore = memctl.Program.BuildPagefileRestoreScript(pf);
+        Check("页文件恢复脚本逐项重建并恢复原来的手动管理模式",
+            pfRestore.Contains(@"Name='C:\pagefile.sys';InitialSize=1024;MaximumSize=2048") &&
+            pfRestore.Contains(@"Name='D:\pagefile.sys';InitialSize=4096;MaximumSize=4096") &&
+            pfRestore.Contains("AutomaticManagedPagefile=$false"));
+        string autoRestore = memctl.Program.BuildPagefileRestoreScript(new PagefileBackup
+        {
+            AutomaticManaged = true,
+            Settings = new List<PagefileSettingBackup>()
+        });
+        Check("原本自动管理时才在末尾切回自动管理",
+            autoRestore.Contains("AutomaticManagedPagefile=$true") && pf.IsValid() &&
+            !new PagefileBackup { Settings = null }.IsValid());
+
+        PagefileBackup parsedPf = memctl.Program.ParsePagefileBackup(
+            "noise\r\nMEMCTL-SNAPSHOT:{\"AutomaticManaged\":false,\"Settings\":[{\"Name\":\"D:\\\\pagefile.sys\",\"InitialSize\":123,\"MaximumSize\":456}]}\r\n");
+        Check("页文件 CIM 快照只接受完整标记与字段",
+            parsedPf != null && parsedPf.AutomaticManaged == false && parsedPf.Settings.Count == 1 &&
+            parsedPf.Settings[0].InitialSize == 123 && parsedPf.Settings[0].MaximumSize == 456 &&
+            memctl.Program.ParsePagefileBackup("MEMCTL-SNAPSHOT:{}") == null);
+
+        var legacyRollback = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { TempApplied = true, PagefileApplied = true, PagefileOriginal = @"C:\pagefile.sys" }
+        });
+        Check("旧版不完整回退记录进入环境预检并明确拒绝猜测",
+            legacyRollback.Count == 2 && legacyRollback.All(x => x.Level == GuardLevel.Warn) &&
+            legacyRollback.Any(x => x.Title.Contains("TEMP")) &&
+            legacyRollback.Any(x => x.Title.Contains("页文件")));
+
+        var interruptedRollback = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { PagefileBackup = pf, PagefileApplied = false }
+        });
+        Check("页文件 apply 中断会在预检提示按快照恢复",
+            interruptedRollback.Count == 1 && interruptedRollback[0].Actual.Contains("中断"));
+
+        var failedUndo = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { PagefileBackup = pf, PagefileApplied = true, PagefileRestorePending = true }
+        });
+        Check("页文件 undo 失败时即使 Applied=true 也持续告警",
+            failedUndo.Count == 1 && failedUndo[0].Actual.Contains("没确认完成"));
+
+        var staleLegacyTemp = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { TempApplied = false, TempOriginal = @"C:\Before" }
+        });
+        Check("旧版 Applied=false 的残留原值也不会被静默覆盖",
+            staleLegacyTemp.Count == 1 && staleLegacyTemp[0].Actual.Contains("可能上次 undo 失败"));
+
+        var emptyLegacyPagefile = EnvCheck.CheckRollbackRecords(new Config
+        {
+            Saved = new SavedState { PagefileApplied = false, PagefileOriginal = "" }
+        });
+        Check("旧页文件空字符串也是原始记录，不等于没有记录",
+            emptyLegacyPagefile.Count == 1 && emptyLegacyPagefile[0].Actual.Contains("旧版"));
+
+        string configRoot = NewSelftestRoot();
+        try
+        {
+            Config staleHolder = new Config { Root = configRoot };
+            staleHolder.SaveOrThrow();
+            Config cliWriter = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            cliWriter.Saved.TempSnapshotComplete = true;
+            cliWriter.Saved.TempOriginal = @"C:\Before";
+            cliWriter.Saved.TempOriginalExists = true;
+            cliWriter.Saved.TempOriginalType = "REG_SZ";
+            cliWriter.SaveOrThrow();
+
+            staleHolder.Intent = Intent.Render;
+            staleHolder.Save();
+            Config mergedConfig = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            Check("旧托盘对象保存设置时合并并保留 CLI 回退快照",
+                mergedConfig.Intent == Intent.Render && mergedConfig.Saved.TempSnapshotComplete &&
+                mergedConfig.Saved.TempOriginal == @"C:\Before" && mergedConfig.Saved.TempOriginalType == "REG_SZ");
+
+            Config staleAutoWriter = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            cliWriter.Intent = Intent.Smooth;
+            cliWriter.Save();
+            staleAutoWriter.UpdateSavedState(saved => saved.AutostartApplied = true);
+            Config mergedAuto = Config.Parse(File.ReadAllText(staleHolder.ConfigPath));
+            Check("单项回退状态更新也保留磁盘上的最新意图与快照",
+                mergedAuto.Intent == Intent.Smooth && mergedAuto.Saved.AutostartApplied &&
+                mergedAuto.Saved.TempSnapshotComplete && mergedAuto.Saved.TempOriginal == @"C:\Before");
+        }
+        finally { TryDelete(configRoot); }
+
         var noDir = EnvCheck.JudgeCacheDisk("", "40", 100, 5);
         Check("缓存盘：偏好里没有目录 → 不出项", noDir.Level == GuardLevel.Ok && string.IsNullOrEmpty(noDir.Actual));
 

@@ -182,8 +182,9 @@ public static partial class SelfTest
                 };
                 identity.Feed(aeRunning);
                 List<HealthEvent> exitWhileOtherRuns = identity.Feed(onlyOther);
-                Check("AE 退出而其它编辑器仍运行时仍产生异常退出事件",
-                    exitWhileOtherRuns.Count(x => x.Kind == HealthEventKind.AbnormalExit) == 1);
+                Check("没有退出码时不因 AE 消失就断言异常退出",
+                    exitWhileOtherRuns.Count(x => x.Kind == HealthEventKind.AbnormalExit) == 0 &&
+                    exitWhileOtherRuns.Count(x => x.Kind == HealthEventKind.CleanExit) == 0);
             }
             finally { TryDelete(identityRoot); }
 
@@ -238,12 +239,46 @@ public static partial class SelfTest
                 List<HealthEvent> e1 = w.Feed(running);
                 List<HealthEvent> e2 = w.Feed(absent);
                 List<HealthEvent> e3 = w.Feed(absent);
-                Check("AE 从有到无且偏好未回写 → 产出一条异常退出事件",
+                Check("AE 从有到无但拿不到退出码 → 不断言异常也不断言正常",
                     e1.Exists(x => x.Kind == HealthEventKind.AeStarted) &&
-                    e2.Count(x => x.Kind == HealthEventKind.AbnormalExit) == 1 &&
-                    e2[0].State != null && e2[0].Text.Contains("取证包："),
-                    e2.Count > 0 ? e2[0].Text : "无事件");
+                    e2.Count(x => x.Kind == HealthEventKind.AbnormalExit) == 0 &&
+                    e2.Count(x => x.Kind == HealthEventKind.CleanExit) == 0,
+                    e2.Count > 0 ? e2[0].Kind.ToString() : "无事件");
                 Check("连续喂无 AE 不会重复产出事件", e3.Count == 0);
+
+                // 多 AfterFX：一个先消失、另一个还在，最后那个也不能把整次会话洗成"正常"
+                AeHealthWatcher multi = new AeHealthWatcher(hcfg, packIncident: false);
+                Outcome twoAe = new Outcome
+                {
+                    Phase = Phase.Rendering,
+                    Sample = new Sample
+                    {
+                        Ae = new AeSignals { Exists = true, Name = "AfterFX", ProcessCount = 2 },
+                        AfterFX = new AeSignals { Exists = true, Name = "AfterFX", ProcessCount = 2 },
+                        Procs = new List<ProcEntry>
+                        {
+                            new ProcEntry { Pid = 4301, Name = "AfterFX" },
+                            new ProcEntry { Pid = 4302, Name = "AfterFX" }
+                        }
+                    }
+                };
+                Outcome oneAe = new Outcome
+                {
+                    Phase = Phase.Rendering,
+                    Sample = new Sample
+                    {
+                        Ae = new AeSignals { Exists = true, Name = "AfterFX", ProcessCount = 1 },
+                        AfterFX = new AeSignals { Exists = true, Name = "AfterFX", ProcessCount = 1 },
+                        Procs = new List<ProcEntry> { new ProcEntry { Pid = 4302, Name = "AfterFX" } }
+                    }
+                };
+                multi.Feed(twoAe);
+                List<HealthEvent> firstGone = multi.Feed(oneAe);
+                List<HealthEvent> lastGone = multi.Feed(absent);
+                Check("一个 AfterFX 先消失时保留未知结论，最后进程不伪造 Clean",
+                    firstGone.Exists(x => x.Kind == HealthEventKind.ExitUncertain) &&
+                    !lastGone.Exists(x => x.Kind == HealthEventKind.CleanExit),
+                    lastGone.Count > 0 ? lastGone[0].Kind.ToString() : "无事件");
 
                 // 正常退出：偏好文件在最后观察之后被回写
                 File.WriteAllText(hcfg.GuardStatePath, Guard.SerializeState(new GuardState
@@ -265,8 +300,8 @@ public static partial class SelfTest
                 w2.Feed(running);
                 File.SetLastWriteTimeUtc(prefFile, DateTime.UtcNow.AddSeconds(1));
                 List<HealthEvent> clean = w2.Feed(absent);
-                Check("偏好文件在其后被回写 → 判为正常退出",
-                    clean.Exists(x => x.Kind == HealthEventKind.CleanExit) &&
+                Check("只有偏好时间戳时保留退出原因未知",
+                    !clean.Exists(x => x.Kind == HealthEventKind.CleanExit) &&
                     !clean.Exists(x => x.Kind == HealthEventKind.AbnormalExit),
                     clean.Count > 0 ? clean[0].Kind.ToString() : "无事件");
             }

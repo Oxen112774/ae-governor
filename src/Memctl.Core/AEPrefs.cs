@@ -17,6 +17,14 @@ public sealed class AEPrefs
 
     private string[] _lines;
     private string _newline = "\r\n";
+    private readonly List<PendingEdit> _pending = new();
+
+    private sealed class PendingEdit
+    {
+        public string Section;
+        public string Key;
+        public string Value;
+    }
 
     public static AEPrefs Find(Config cfg)
     {
@@ -95,6 +103,12 @@ public sealed class AEPrefs
 
     public void Load()
     {
+        LoadDisk();
+        _pending.Clear();
+    }
+
+    private void LoadDisk()
+    {
         byte[] bytes = File.ReadAllBytes(FilePath);
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
         {
@@ -139,6 +153,16 @@ public sealed class AEPrefs
 
     /// <summary>写入某节下的键值，节或键不存在时补一行。返回是否真的改动。</summary>
     public bool Set(string section, string key, string value)
+    {
+        bool changed = SetCore(section, key, value);
+        // 即使用户要的值与这份旧快照相同，也属于显式意图：磁盘上的值可能已被另一个实例改掉。
+        _pending.RemoveAll(x => string.Equals(x.Section, section, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(x.Key, key, StringComparison.OrdinalIgnoreCase));
+        _pending.Add(new PendingEdit { Section = section, Key = key, Value = value });
+        return changed;
+    }
+
+    private bool SetCore(string section, string key, string value)
     {
         bool unchanged;
         string existing = Get(section, key);
@@ -191,22 +215,55 @@ public sealed class AEPrefs
         return true;
     }
 
-    /// <summary>写回磁盘，先备份。</summary>
+    /// <summary>
+    /// 写回磁盘，先备份。跨进程锁内重读最新文件再重放本次修改，
+    /// 否则另一个 memctl 实例先写进去的内容会被这份旧快照整份覆盖。
+    /// 锁文件不删除：删掉一个已被别人打开的锁文件，后来者会拿到另一把锁。
+    /// </summary>
     public string Commit(bool allowAeRunning = false)
     {
+        if (!allowAeRunning && Guard.IsAeRunning())
+            throw new InvalidOperationException("AE 正在运行，已停止写入偏好，避免覆盖 AE 的改动。");
+
+        using FileStream lockStream = AcquireLock();
+        if (!allowAeRunning && Guard.IsAeRunning())
+            throw new InvalidOperationException("等待偏好锁期间 AE 已启动，已停止写入。");
+
+        PendingEdit[] edits = _pending.ToArray();
+        LoadDisk();
+        foreach (PendingEdit edit in edits) SetCore(edit.Section, edit.Key, edit.Value);
+
         string bak = FilePath + ".memctl.bak";
         if (!File.Exists(bak)) File.Copy(FilePath, bak, false);
-        string nl = _newline;
+
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < _lines.Length; i++)
         {
             sb.Append(_lines[i]);
-            if (i < _lines.Length - 1) sb.Append(nl);
+            if (i < _lines.Length - 1) sb.Append(_newline);
         }
-        if (!allowAeRunning && Guard.IsAeRunning())
-            throw new InvalidOperationException("AE 正在运行，已停止写入偏好，避免覆盖 AE 的改动。");
         AtomicFiles.WriteAllBytes(FilePath, Enc.GetBytes(sb.ToString()));
+        _pending.Clear();
         return bak;
+    }
+
+    private FileStream AcquireLock()
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (true)
+        {
+            try
+            {
+                return new FileStream(FilePath + ".memctl.lock", FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex)
+            {
+                if (DateTime.UtcNow >= deadline)
+                    throw new TimeoutException("另一个 memctl 实例正在写偏好，等待 5 秒后仍未取得锁。", ex);
+                Thread.Sleep(50);
+            }
+        }
     }
 
     private int FindSection(string section)

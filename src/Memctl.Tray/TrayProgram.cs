@@ -87,6 +87,9 @@ internal sealed class TrayContext : ApplicationContext
     private volatile bool _paused;
     private volatile bool _running = true;
     private DateTime _lastAlert = DateTime.MinValue;
+    private readonly GuardAlertTracker _envAlerts = new();
+    private DateTime _lastEnvCheckUtc = DateTime.UtcNow;
+    private int _envCheckBusy;
     private StatusForm _statusForm;
 
     /// <summary>桌面面板。全进程只允许有一个，关掉窗口只是隐藏，不销毁。</summary>
@@ -225,20 +228,67 @@ internal sealed class TrayContext : ApplicationContext
         ThreadPool.QueueUserWorkItem(_ => StartupEnvCheck());
     }
 
-    /// <summary>启动时跑一次体检，有值得处理的项就提示一次；只弹一次，不反复打扰。</summary>
+    /// <summary>
+    /// 启动时后台体检：警告/致命项列出具体标题。之后每 10 分钟复检，
+    /// 只有致命项会按标题冷却再提醒——普通警告不反复弹。
+    /// </summary>
     private void StartupEnvCheck()
     {
+        // 与周期复检共用同一个忙标志：首次体检若因扫缓存超过 10 分钟，不能让周期任务插进来重跑。
+        if (Interlocked.CompareExchange(ref _envCheckBusy, 1, 0) != 0) return;
         try
         {
             GuardReport rep = Guard.Run(_cfg);
-            int n = rep.Count(GuardLevel.Warn) + rep.Count(GuardLevel.Fatal);
-            if (n > 0) QueueBalloon("环境预检", $"发现 {n} 项值得处理，打开面板查看详情", ToolTipIcon.Warning);
-            Log.Write(_cfg.LogPath, $"tray 启动环境预检 warn={rep.Count(GuardLevel.Warn)} fatal={rep.Count(GuardLevel.Fatal)}");
+            _lastEnvCheckUtc = DateTime.UtcNow;
+            PublishEnvCheck(rep, startup: true);
         }
         catch (Exception ex)
         {
             Log.Write(_cfg.LogPath, "tray 启动环境预检异常：" + ex.Message);
         }
+        finally { Interlocked.Exchange(ref _envCheckBusy, 0); }
+    }
+
+    private void MaybeRepeatEnvCheck()
+    {
+        if ((DateTime.UtcNow - _lastEnvCheckUtc).TotalMinutes < 10) return;
+        if (Interlocked.CompareExchange(ref _envCheckBusy, 1, 0) != 0) return;
+
+        _lastEnvCheckUtc = DateTime.UtcNow;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try { PublishEnvCheck(Guard.Run(_cfg), startup: false); }
+            catch (Exception ex) { Log.Write(_cfg.LogPath, "tray 周期环境预检异常：" + ex.Message); }
+            finally { Interlocked.Exchange(ref _envCheckBusy, 0); }
+        });
+    }
+
+    private void PublishEnvCheck(GuardReport rep, bool startup)
+    {
+        int fatal = rep.Count(GuardLevel.Fatal);
+        int warn = rep.Count(GuardLevel.Warn);
+
+        if (_envAlerts.ShouldAlert(rep.Items, DateTime.UtcNow))
+        {
+            string detail = string.Join("；", rep.Items
+                .Where(x => x.Level == GuardLevel.Fatal)
+                .Take(2)
+                .Select(x => x.Title + "：" + x.Actual));
+            QueueBalloon(startup ? "环境预检 · 致命项" : "环境预检 · 致命项提醒",
+                Clip($"致命 {fatal} · 警告 {warn}。{detail}。打开面板查看处理步骤。", 240), ToolTipIcon.Error);
+        }
+        else if (startup && fatal == 0 && warn > 0)
+        {
+            string titles = string.Join("、", rep.Items
+                .Where(x => x.Level == GuardLevel.Warn)
+                .Select(x => x.Title)
+                .Distinct()
+                .Take(3));
+            QueueBalloon("环境预检",
+                Clip($"发现 {warn} 项值得处理：{titles}。打开面板查看详情", 240), ToolTipIcon.Warning);
+        }
+
+        Log.Write(_cfg.LogPath, $"tray {(startup ? "启动" : "周期")}环境预检 warn={warn} fatal={fatal}");
     }
 
     /// <summary>
@@ -293,6 +343,7 @@ internal sealed class TrayContext : ApplicationContext
 
             // 崩溃/未响应属于观测，不算"干预"，所以暂停时也照报（Peek 也会喂健康观测）
             if (o != null) HandleHealth(o);
+            MaybeRepeatEnvCheck();
 
             for (int i = 0; i < 4 && _running; i++) Thread.Sleep(500);
         }
@@ -304,8 +355,8 @@ internal sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>
-    /// 把 Core 产出的健康事件变成气泡。事件判定与取证已下沉到 AeHealthWatcher，
-    /// 托盘只负责显示；未响应与异常退出的气泡文案逐字保留自旧实现。
+    /// 把 Core 产出的健康事件变成气泡。事件判定与取证在 AeHealthWatcher，
+    /// 托盘只负责显示；证据不足的退出只写日志，不弹"异常"气泡。
     /// </summary>
     private void HandleHealth(Outcome o)
     {
@@ -649,8 +700,8 @@ internal sealed class TrayContext : ApplicationContext
                 _autoStart.Enabled = true;
                 if (error == null)
                 {
-                    _cfg.Saved.AutostartApplied = !already;
-                    _cfg.Save();
+                    try { _cfg.UpdateSavedState(saved => saved.AutostartApplied = !already); }
+                    catch (Exception ex) { error = "任务已修改，但本地状态没保存成功：" + ex.Message; }
                 }
                 _autoStart.Checked = _cfg.Saved.AutostartApplied;
                 if (error != null)

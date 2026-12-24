@@ -122,6 +122,83 @@ public static partial class SelfTest
             comps = new List<PlanComp> { new PlanComp { name = "x", used = 0, weight = 1 } }
         }, 5).Count == 1);
 
+        string reliabilityRoot = NewSelftestRoot();
+        try
+        {
+            string prefsPath = Path.Combine(reliabilityRoot, "After Effects 26.0 Prefs.txt");
+            File.WriteAllText(prefsPath, "[\"Concurrent Frame Rendering\"]\r\n\t\"Enabled\" = \"01\"\r\n");
+            AEPrefs first = new AEPrefs { FilePath = prefsPath };
+            AEPrefs stale = new AEPrefs { FilePath = prefsPath };
+            first.Load();
+            stale.Load();
+            first.Set("Concurrent Frame Rendering", "First", "\"1\"");
+            first.Commit();
+            stale.Set("Concurrent Frame Rendering", "Second", "\"2\"");
+            stale.Commit();
+            AEPrefs merged = new AEPrefs { FilePath = prefsPath };
+            merged.Load();
+            Check("偏好提交重读并重放改动，不用旧快照覆盖其它写入",
+                merged.Get("Concurrent Frame Rendering", "First") == "1" &&
+                merged.Get("Concurrent Frame Rendering", "Second") == "2");
+
+            string noOpPath = Path.Combine(reliabilityRoot, "NoOp Prefs.txt");
+            File.WriteAllText(noOpPath, "[\"Concurrent Frame Rendering\"]\r\n\t\"Mfr\" = \"4\"\r\n\t\"Reserve\" = \"20\"\r\n");
+            AEPrefs changedFirst = new AEPrefs { FilePath = noOpPath };
+            AEPrefs explicitNoOp = new AEPrefs { FilePath = noOpPath };
+            changedFirst.Load();
+            explicitNoOp.Load();
+            changedFirst.Set("Concurrent Frame Rendering", "Mfr", "\"6\"");
+            changedFirst.Commit();
+            explicitNoOp.Set("Concurrent Frame Rendering", "Mfr", "\"4\"");
+            explicitNoOp.Set("Concurrent Frame Rendering", "Reserve", "\"30\"");
+            explicitNoOp.Commit();
+            AEPrefs noOpMerged = new AEPrefs { FilePath = noOpPath };
+            noOpMerged.Load();
+            Check("对旧快照是 no-op 的显式设置也会在锁内重放",
+                noOpMerged.Get("Concurrent Frame Rendering", "Mfr") == "4" &&
+                noOpMerged.Get("Concurrent Frame Rendering", "Reserve") == "30");
+
+            string concurrentPath = Path.Combine(reliabilityRoot, "Concurrent Prefs.txt");
+            File.WriteAllText(concurrentPath, "[\"Concurrent Frame Rendering\"]\r\n");
+            List<AEPrefs> writers = new List<AEPrefs>();
+            for (int i = 0; i < 6; i++)
+            {
+                AEPrefs writer = new AEPrefs { FilePath = concurrentPath };
+                writer.Load();
+                writers.Add(writer);
+            }
+            string concurrentError = null;
+            using (ManualResetEventSlim start = new ManualResetEventSlim(false))
+            {
+                Task[] tasks = writers.Select((writer, index) => Task.Run(() =>
+                {
+                    start.Wait();
+                    writer.Set("Concurrent Frame Rendering", "Parallel" + index, "\"1\"");
+                    writer.Commit();
+                })).ToArray();
+                try { start.Set(); Task.WaitAll(tasks); }
+                catch (Exception ex) { concurrentError = ex.GetBaseException().Message; }
+            }
+            AEPrefs concurrent = new AEPrefs { FilePath = concurrentPath };
+            concurrent.Load();
+            Check("多个并行偏好提交互不丢改动",
+                concurrentError == null && Enumerable.Range(0, 6).All(i =>
+                    concurrent.Get("Concurrent Frame Rendering", "Parallel" + i) == "1"), concurrentError);
+
+            string aep = Path.Combine(reliabilityRoot, "expanded-too-large.aep");
+            byte[] expanded = System.Text.Encoding.ASCII.GetBytes(new string('x', 128 * 1024));
+            using (FileStream output = File.Create(aep))
+            using (System.IO.Compression.GZipStream gzip = new System.IO.Compression.GZipStream(
+                output, System.IO.Compression.CompressionMode.Compress))
+                gzip.Write(expanded, 0, expanded.Length);
+
+            bool bounded = false;
+            try { Plan.Scan(aep, 64 * 1024); }
+            catch (InvalidDataException) { bounded = true; }
+            Check("AEP 解压后超过上限会拒绝扫描", bounded);
+        }
+        finally { TryDelete(reliabilityRoot); }
+
         Console.WriteLine();
         Console.WriteLine("其它");
         Config cfg = new Config();
@@ -170,6 +247,63 @@ public static partial class SelfTest
             Math.Abs(back.PrivateMB - 8123.5) < 0.001 &&
             Math.Abs((back.LastSeenUtc - st.LastSeenUtc).TotalSeconds) < 1,
             back == null ? "反序列化失败" : "PID " + back.Pid);
+
+        Check("没有退出证据时不因偏好未回写就断言异常退出",
+            Guard.ClassifyExit(st, false, st.LastSeenUtc.AddMinutes(-1)) != ExitVerdict.Suspect);
+        Check("仅凭偏好回写时间戳不断言正常退出",
+            Guard.ClassifyExit(st, false, st.LastSeenUtc.AddMinutes(1)) != ExitVerdict.Clean);
+        Check("进程退出码 0 可直接确认正常收尾",
+            Guard.ClassifyExit(st, false, null, 0) == ExitVerdict.Clean);
+        Check("非零退出码优先于偏好时间戳且只判疑似异常",
+            Guard.ClassifyExit(st, false, st.LastSeenUtc.AddMinutes(1), unchecked((int)0xC0000005))
+                == ExitVerdict.Suspect);
+
+        GuardState sessionState = new GuardState
+        {
+            Pid = 4243,
+            LastSeenUtc = st.LastSeenUtc,
+            ExitCode = 0,
+            SessionHadAbnormalExit = true
+        };
+        Check("更早进程异常不会被最后进程的退出码 0 改写成正常",
+            Guard.ClassifyExit(sessionState, false, null) == ExitVerdict.Suspect);
+        sessionState.SessionHadAbnormalExit = false;
+        sessionState.SessionHadUncertainExit = true;
+        Check("更早进程证据不足时整次会话不确认正常",
+            Guard.ClassifyExit(sessionState, false, null) == ExitVerdict.Uncertain);
+        Check("空原生句柄不会伪造退出码 0",
+            !Native.TryGetExitedProcessCode(IntPtr.Zero, out int emptyCode, out bool emptyRunning) &&
+            emptyCode == 0 && !emptyRunning);
+
+        DateTime alertStart = DateTime.UtcNow;
+        GuardAlertTracker alerts = new GuardAlertTracker();
+        List<GuardItem> fatalItems = new List<GuardItem>
+        {
+            new GuardItem { Level = GuardLevel.Fatal, Title = "旧版 Intel OpenCL", Actual = "坏版本" }
+        };
+        Check("致命项首次提示、冷却内不重复、到 30 分钟再提示",
+            alerts.ShouldAlert(fatalItems, alertStart) &&
+            !alerts.ShouldAlert(fatalItems, alertStart.AddMinutes(29)) &&
+            alerts.ShouldAlert(fatalItems, alertStart.AddMinutes(30)));
+        Check("致命项消失后复位，再出现立即提示",
+            !alerts.ShouldAlert(Array.Empty<GuardItem>(), alertStart.AddMinutes(31)) &&
+            alerts.ShouldAlert(fatalItems, alertStart.AddMinutes(32)) &&
+            !alerts.ShouldAlert(new List<GuardItem>
+            {
+                new GuardItem { Level = GuardLevel.Warn, Title = "普通警告" }
+            }, alertStart.AddMinutes(33)));
+
+        GuardAlertTracker stableAlerts = new GuardAlertTracker();
+        GuardItem changing = new GuardItem { Level = GuardLevel.Fatal, Title = "压缩磁盘缓存", Actual = "命中 1 处" };
+        GuardItem secondFatal = new GuardItem { Level = GuardLevel.Fatal, Title = "旧版 Intel OpenCL", Actual = "坏版本" };
+        bool stableFirst = stableAlerts.ShouldAlert(new[] { changing }, alertStart);
+        changing.Actual = "命中 2 处，路径也不同";
+        bool textChanged = stableAlerts.ShouldAlert(new[] { changing }, alertStart.AddMinutes(10));
+        bool added = stableAlerts.ShouldAlert(new[] { changing, secondFatal }, alertStart.AddMinutes(20));
+        bool oneResolved = stableAlerts.ShouldAlert(new[] { secondFatal }, alertStart.AddMinutes(30));
+        Check("实测文本变化和部分修复都不绕过各项 30 分钟冷却",
+            stableFirst && !textChanged && added && !oneResolved &&
+            stableAlerts.ShouldAlert(new[] { secondFatal }, alertStart.AddMinutes(50)));
 
         Check("自动保存间隔风险判定",
             Guard.IsAutoSaveRisky(0) && Guard.IsAutoSaveRisky(30) && !Guard.IsAutoSaveRisky(10));

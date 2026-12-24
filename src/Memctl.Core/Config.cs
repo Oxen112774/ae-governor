@@ -72,15 +72,52 @@ public sealed class PluginRule
     public string Source { get; set; }
 }
 
+/// <summary>一个固定页文件项的原状。恢复时按这份记录逐项重建，而不是一律删光。</summary>
+public sealed class PagefileSettingBackup
+{
+    public string Name { get; set; }
+    public uint InitialSize { get; set; }
+    public uint MaximumSize { get; set; }
+}
+
+/// <summary>
+/// 页文件整体原状：自动管理开关 + 全部固定项。
+/// 只有这两样都拿到了才算有效快照——少一样就没法还原，只能提示人工处理。
+/// </summary>
+public sealed class PagefileBackup
+{
+    public bool? AutomaticManaged { get; set; }
+    public List<PagefileSettingBackup> Settings { get; set; } = new();
+
+    public bool IsValid()
+    {
+        if (!AutomaticManaged.HasValue || Settings == null) return false;
+        foreach (PagefileSettingBackup setting in Settings)
+            if (setting == null || string.IsNullOrWhiteSpace(setting.Name)) return false;
+        return true;
+    }
+}
+
 public sealed class SavedState
 {
     public string TempOriginal { get; set; }
     public string TmpOriginal { get; set; }
+    /// <summary>TEMP / TMP 原本是否存在。没这一位就分不清"原本没有"和"没记下来"。</summary>
+    public bool TempOriginalExists { get; set; }
+    public bool TmpOriginalExists { get; set; }
+    /// <summary>REG_SZ / REG_EXPAND_SZ。猜错会改变 %变量% 的展开语义，所以必须原样记下来。</summary>
+    public string TempOriginalType { get; set; }
+    public string TmpOriginalType { get; set; }
+    public bool TempSnapshotComplete { get; set; }
     public bool TempApplied { get; set; }
     public bool PagefileApplied { get; set; }
     public bool PriorityApplied { get; set; }
     public bool AutostartApplied { get; set; }
+    /// <summary>v1.1.1 及更早只存了页文件路径列表；信息不足，不能据此安全回退。</summary>
     public string PagefileOriginal { get; set; }
+    public PagefileBackup PagefileBackup { get; set; }
+    /// <summary>undo 已开始但还没确认成功。期间系统可能只恢复了一半。</summary>
+    public bool PagefileRestorePending { get; set; }
 }
 
 /// <summary>
@@ -417,18 +454,72 @@ public sealed class Config
         if (!string.IsNullOrWhiteSpace(root)) cfg.Root = root;
         if (invalidExisting)
             Log.Write(cfg.LogPath, "配置文件读取或解析失败，本次使用默认配置且保留原文件：" + probe);
-        else
-            cfg.Save();
+        else if (!File.Exists(cfg.ConfigPath))
+            cfg.Save(); // 首次运行生成一份；已有文件不在启动时重写，免得把别人刚写的状态盖回去
         return cfg;
     }
 
+    /// <summary>
+    /// 保存普通设置（意图、路径、开机自启等）。锁内先取磁盘上的最新回退状态再写，
+    /// 否则托盘这类长期持有 Config 的调用方会把 CLI 刚写入的系统快照整份抹掉。
+    /// </summary>
     public void Save()
     {
         try
         {
-            Directory.CreateDirectory(ToolDir);
-            AtomicFiles.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
+            using FileStream lockStream = AcquireAdjustmentLock();
+            if (File.Exists(ConfigPath))
+            {
+                Config disk = Parse(File.ReadAllText(ConfigPath));
+                if (disk == null) throw new InvalidOperationException("配置文件无法解析，已拒绝覆盖。");
+                Saved = disk.Saved;
+            }
+            SaveOrThrow();
         }
         catch { }
+    }
+
+    /// <summary>直接落盘。调用方必须已持有系统调整锁，并且确认 Saved 是磁盘上的最新状态。</summary>
+    public void SaveOrThrow()
+    {
+        Directory.CreateDirectory(ToolDir);
+        AtomicFiles.WriteAllText(ConfigPath, JsonSerializer.Serialize(this, Opts));
+    }
+
+    /// <summary>只改回退状态的某一项，其余字段一律以磁盘为准。</summary>
+    public void UpdateSavedState(Action<SavedState> update)
+    {
+        using FileStream lockStream = AcquireAdjustmentLock();
+        Config target = this;
+        if (File.Exists(ConfigPath))
+        {
+            target = Parse(File.ReadAllText(ConfigPath))
+                     ?? throw new InvalidOperationException("配置文件无法解析，已拒绝修改回退状态。");
+            target.Root = Root; // 保留本次进程实际在用的根（MEMCTL_ROOT 可能覆盖了文件里的值）
+        }
+        update(target.Saved);
+        target.SaveOrThrow();
+        Saved = target.Saved;
+    }
+
+    /// <summary>系统级调整的跨进程互斥。锁文件常驻不删，删掉已打开的锁文件会让后来者拿到另一把锁。</summary>
+    private FileStream AcquireAdjustmentLock()
+    {
+        Directory.CreateDirectory(ToolDir);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+        while (true)
+        {
+            try
+            {
+                return new FileStream(Path.Combine(ToolDir, "system-adjustments.lock"),
+                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex)
+            {
+                if (DateTime.UtcNow >= deadline)
+                    throw new TimeoutException("另一个 memctl 正在修改配置或系统设置，等待 10 秒仍未取得锁。", ex);
+                Thread.Sleep(50);
+            }
+        }
     }
 }
