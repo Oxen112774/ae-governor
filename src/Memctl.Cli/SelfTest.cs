@@ -482,6 +482,7 @@ public static partial class SelfTest
         RunSettingsTests();
         RunMiniTests();
         RunPerfTests();
+        RunThrottleTests();
         RunBubbleTests();
         RunShareTests();
         RunUpdateTests();

@@ -77,6 +77,8 @@ internal static class Program
                     return CmdApply(flags);
                 case "undo":
                     return CmdUndo(flags);
+                case "throttle":
+                    return CmdThrottle();
                 case "detect":
                     return CmdDetect();
                 case "config":
@@ -1092,6 +1094,27 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>只读查看水位分档联动的规则与上次档位，不采样、不改系统状态。</summary>
+    private static int CmdThrottle()
+    {
+        ThrottleSettings t = _cfg.Throttle;
+        Console.WriteLine();
+        Console.WriteLine("水位分档联动");
+        Console.WriteLine("────────────────────────────────────────");
+        Console.WriteLine($"  开关        {(t.Enabled ? "开启" : "关闭")}");
+        Console.WriteLine($"  上次档位    {ThrottleExecutor.ReadLastTier(_cfg)}");
+        Console.WriteLine($"  轻制动      ≥ {t.LightPercent:F0}%  → 闲置后台效率模式 + 磁盘 VeryLow + {t.LightCapMB} MB 上限");
+        Console.WriteLine($"  强制让路    ≥ {t.HeavyPercent:F0}%  → 再加后台 CPU Idle + {t.HeavyCapMB} MB 上限");
+        Console.WriteLine($"  降档条件    低于升档线 {t.ExitMarginPercent:F0}% 且稳住 {t.HoldSeconds} 秒，一次退一档");
+        Console.WriteLine($"  I/O 调度    {(t.IoPriorityEnabled ? "开启" : "关闭")}（线程级，按原值还原）");
+        Console.WriteLine($"  手动上限    {(_cfg.BackgroundWorkingSetCapMB > 0 ? _cfg.BackgroundWorkingSetCapMB + " MB" : "未设")}");
+        Console.WriteLine();
+        Console.WriteLine("  改参数：memctl config --set throttle.light=78 --set throttle.heavy=88");
+        Console.WriteLine("  全还原：memctl undo --priority（只还原本工具改过的线程与优先级）");
+        Console.WriteLine();
+        return 0;
+    }
+
     private static int CmdUndo(HashSet<string> flags)
     {
         bool all = flags.Contains("all");
@@ -1107,7 +1130,14 @@ internal static class Program
         ReloadConfig();
 
         if (all || flags.Contains("temp")) UndoTemp();
-        if (all || flags.Contains("priority")) UndoPriority();
+        if (all || flags.Contains("priority"))
+        {
+            UndoPriority();
+            int io = IoPriorityScheduler.RestoreFromDisk(_cfg);
+            int cpu = ThrottleExecutor.RestoreFromDisk(_cfg);
+            if (io + cpu > 0)
+                Console.WriteLine($"  [还原] 分档联动记账 {io + cpu} 项已恢复（磁盘 I/O {io}，CPU 优先级 {cpu}）。");
+        }
         if (all || flags.Contains("pagefile")) UndoPagefile();
         if (all || flags.Contains("autostart")) UndoAutostart();
         Console.WriteLine();

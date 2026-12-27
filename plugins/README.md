@@ -22,6 +22,8 @@ AfterFX.exe --verify
 | 这套工程规格能不能跑 | `Budget` |
 | 该不该弹气泡、给哪些按钮 | `BubblePolicy` + `Actions` |
 | 后台进程该不该限额 / 降频 | `PerfPolicy` |
+| 提交内存到哪一档、对谁降权 | `ThrottlePolicy` |
+| 磁盘 I/O 优先级枚举与线程记账 | `NativeIo` |
 | 前后差异有没有意义（5% 门槛） | `PerfPolicy.Compare` |
 
 没有另写一份「假装它会怎么做」的模拟规则。改了 Core 里的判断，这里的输出会跟着变。
@@ -50,20 +52,25 @@ plugins\run-drill.cmd
 | `4k-third` | 同上但并发已降到 2 路 | 仍弹气泡，但**不再重复催降并发**，改给缓存上限 |
 | `render-peak` | 32GB、4K 16bpc、5 路渲染子进程 | 阶段「渲染」，提示位深与并发，气泡给「5 → 3」 |
 | `light-1080p` | 1080p 常规剪辑、内存宽裕 | **完全不弹、一项都不限**——不打扰也是有效性 |
+| `throttle-heavy` | 16GB、93% 提交、强制让路 | 分档到「强制让路」：磁盘 VeryLow + CPU Idle + 256 MB 上限，AE 仍豁免 |
 
 ## 一件必须说清楚的事
 
-默认配置下，v1.4.0 新增的**后台工作集限额是关的**（`perf.wscap = 0`）、**EcoQoS 效率模式也是关的**（`perf.ecoqos = 0`）。
+手动常驻的**后台工作集限额默认关**（`perf.wscap = 0`）、**EcoQoS 默认关**（`perf.ecoqos = 0`）。
+推演里「后台占用改善 xx%」那一项是按已启用测算的，不是默认就常开。
 
-这是故意的：限额和降频属于「会改变别的程序行为」的动作，默认替用户打开风险太大。推演里给出的「限额命中 / 预计让出多少 MB」是**按已启用测算**的，不是默认就已经在生效。
+v1.4.1 起不同了：**水位分档联动默认开**（`throttle.enable = 1`、`io.enable = 1`）——
+它平时不动，只在提交内存到 80% 起临时给闲置后台降权，水位回落后自动还原，
+所以比常开限额温和得多。推演里「分档联动」那一行显示的就是默认规则下的真实行为。
 
-想让它们在真机上生效，在面板「高级设置」里打开，或命令行：
+想让限额与 EcoQoS 常驻生效，在面板「高级设置」里打开，或命令行：
 
 ```bat
 memctl config --set perf.wscap=512 --set perf.ecoqos=1
 ```
 
-还原：`memctl config --set perf.wscap=0 --set perf.ecoqos=0`
+还原：`memctl config --set perf.wscap=0 --set perf.ecoqos=0`；
+还原分档联动改过的线程与优先级：`memctl undo --priority`。
 
 ## 怎么判断「有作用」
 

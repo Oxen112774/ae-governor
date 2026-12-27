@@ -178,6 +178,57 @@ public static class Settings
             },
             new SettingDef
             {
+                Key = "throttle.enable",
+                Label = "水位分档联动",
+                Hint = "1 开启，0 关闭。提交内存到 80% 起给闲置后台逐层降权（效率模式、磁盘 I/O、工作集上限），到 90% 再压后台 CPU 优先级；水位回落自动还原。不冻结、不杀进程。",
+                Min = 0, Max = 1, Decimals = 0, Unit = "",
+                Get = c => c.Throttle.Enabled ? 1 : 0,
+                Set = (c, v) => c.Throttle.Enabled = v >= 0.5
+            },
+            new SettingDef
+            {
+                Key = "throttle.light",
+                Label = "轻制动水位",
+                Hint = "提交内存到这个百分比开始给闲置后台让路（效率模式 + 磁盘降权 + 512 MB 上限）。",
+                Min = 65, Max = 95, Decimals = 0, Unit = "%",
+                Get = c => c.Throttle.LightPercent,
+                Set = (c, v) => c.Throttle.LightPercent = v,
+                Validate = (c, v) => v >= c.Throttle.HeavyPercent
+                    ? $"轻制动线（{v:F0}%）不能高于强制让路线（{c.Throttle.HeavyPercent:F0}%）"
+                    : null
+            },
+            new SettingDef
+            {
+                Key = "throttle.heavy",
+                Label = "强制让路水位",
+                Hint = "提交内存到这个百分比，额外把闲置后台 CPU 优先级压到 Idle，并把工作集上限收紧到 256 MB。",
+                Min = 70, Max = 99, Decimals = 0, Unit = "%",
+                Get = c => c.Throttle.HeavyPercent,
+                Set = (c, v) => c.Throttle.HeavyPercent = v,
+                Validate = (c, v) => v <= c.Throttle.LightPercent
+                    ? $"强制让路线（{v:F0}%）不能低于轻制动线（{c.Throttle.LightPercent:F0}%）"
+                    : null
+            },
+            new SettingDef
+            {
+                Key = "throttle.hold",
+                Label = "降档保持时间",
+                Hint = "水位回落后要稳住多少秒才恢复后台权限。回差加保持时间是为了防止临界点反复抖动。",
+                Min = 5, Max = 180, Decimals = 0, Unit = "秒",
+                Get = c => c.Throttle.HoldSeconds,
+                Set = (c, v) => c.Throttle.HoldSeconds = (int)v
+            },
+            new SettingDef
+            {
+                Key = "io.enable",
+                Label = "磁盘 I/O 优先级调度",
+                Hint = "1 开启，0 关闭。轻制动起，把闲置后台的线程 I/O 优先级降到 VeryLow，让 AE 和缓存写入先走；水位回落按原值还原。",
+                Min = 0, Max = 1, Decimals = 0, Unit = "",
+                Get = c => c.Throttle.IoPriorityEnabled ? 1 : 0,
+                Set = (c, v) => c.Throttle.IoPriorityEnabled = v >= 0.5
+            },
+            new SettingDef
+            {
                 Key = "perf.bubbles",
                 Label = "带按钮的动作气泡",
                 Hint = "1 开启，0 关闭。开启后遇到能立刻处理的问题（内存吃紧、" +
@@ -402,7 +453,11 @@ public static class Settings
         CopyInto(cfg.ProtectCfg, d.ProtectCfg);
         CopyInto(cfg.Phase, d.Phase);
         CopyInto(cfg.BlackBox, d.BlackBox);
+        CopyInto(cfg.Throttle, d.Throttle);
 
+        cfg.BackgroundWorkingSetCapMB = d.BackgroundWorkingSetCapMB;
+        cfg.UseEcoQos = d.UseEcoQos;
+        cfg.UseActionBubbles = d.UseActionBubbles;
         cfg.MinTrimMB = d.MinTrimMB;
         cfg.IdleSeconds = d.IdleSeconds;
         cfg.CooldownSeconds = d.CooldownSeconds;
@@ -433,6 +488,18 @@ public static class Settings
         dst.RenderCpuPercent = src.RenderCpuPercent;
         dst.CacheCpuPercent = src.CacheCpuPercent;
         dst.RenderSlopeMBps = src.RenderSlopeMBps;
+    }
+
+    private static void CopyInto(ThrottleSettings dst, ThrottleSettings src)
+    {
+        dst.Enabled = src.Enabled;
+        dst.LightPercent = src.LightPercent;
+        dst.HeavyPercent = src.HeavyPercent;
+        dst.ExitMarginPercent = src.ExitMarginPercent;
+        dst.HoldSeconds = src.HoldSeconds;
+        dst.LightCapMB = src.LightCapMB;
+        dst.HeavyCapMB = src.HeavyCapMB;
+        dst.IoPriorityEnabled = src.IoPriorityEnabled;
     }
 
     private static void CopyInto(BlackBoxSettings dst, BlackBoxSettings src)

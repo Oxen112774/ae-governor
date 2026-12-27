@@ -301,6 +301,16 @@ public sealed class Config
     /// </summary>
     public bool UseEcoQos { get; set; } = false;
 
+    /// <summary>
+    /// 提交内存水位分档联动。
+    ///
+    /// 默认开启「预警 → 轻制动 → 强制让路」三档渐进制动：
+    /// 平时不动，内存吃紧时按档位把闲置后台的 CPU、磁盘 I/O、工作集逐层压下去，
+    /// 水位回落自动还原。所有动作都只针对非保护、非前台、非编辑器进程，
+    /// 不冻结、不杀进程，且可在高级设置里整块关掉。
+    /// </summary>
+    public ThrottleSettings Throttle { get; set; } = new ThrottleSettings();
+
     /// <summary>工作集低于该值不碰，收了也没意义。</summary>
     public int MinTrimMB { get; set; } = 180;
 

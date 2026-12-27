@@ -422,6 +422,29 @@ internal static class Program
             totalEco += ecoHits;
             totalFreedMB += freedMB;
 
+            // 4.5) 分档联动与磁盘 I/O 优先级：水位决定档位，档位决定对后台动多少
+            ThrottleTier tier = ThrottlePolicy.DecideTier(s.CommitPct, cfg.Throttle, ThrottleTier.Normal, 999);
+            int ioHits = 0, cpuIdleHits = 0, planCapMB = 0;
+            int idx = 100;
+            foreach (BgPart b in s.Background)
+            {
+                ProcEntry pe = new ProcEntry
+                {
+                    Name = b.Name, Pid = idx++,
+                    WorkingSet = (long)(b.WorkingSetMB * 1048576),
+                    IdleSeconds = b.IdleSeconds,
+                    IsForeground = b.IsForeground,
+                    IsProtected = b.IsProtected,
+                    IsEditor = b.IsEditor
+                };
+                ThrottlePlan plan = ThrottlePolicy.Plan(tier, cfg, pe, s.CommitPct, s.AvailPhysMB);
+                if (plan.IoVeryLow) ioHits++;
+                if (plan.CpuIdle) cpuIdleHits++;
+                if (plan.CapMB > planCapMB) planCapMB = plan.CapMB;
+            }
+            Console.WriteLine($"  分档联动    {ThrottlePolicy.Describe(tier)}（提交 {s.CommitPct:F0}%）· 磁盘降权 {ioHits} 项 · CPU Idle {cpuIdleHits} 项 · 有效上限 {planCapMB} MB");
+            md.AppendLine($"- 分档联动：**{ThrottlePolicy.Describe(tier)}**（提交 {s.CommitPct:F0}%），磁盘 I/O VeryLow 命中 {ioHits} 项、CPU Idle 命中 {cpuIdleHits} 项，联动上限 {planCapMB} MB。AE、受保护与前台进程一律豁免。");
+
             // 5) 前后对比。
             // Compare.Diff 的方向是「数值变小 = 改善」，所以喂给它的是后台工作集总量，
             // 不能喂「可用内存」（可用内存变大才是好事，方向正好相反）。

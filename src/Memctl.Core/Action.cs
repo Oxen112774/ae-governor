@@ -13,7 +13,11 @@ public enum ActionKind
     /// <summary>给后台进程设了工作集上限。</summary>
     WorkingSetCap,
     /// <summary>把后台进程切到了效率模式。</summary>
-    EcoQos
+    EcoQos,
+    /// <summary>把闲置后台线程的磁盘 I/O 优先级降到 VeryLow。</summary>
+    IoPriority,
+    /// <summary>水位分档联动（档位切换或重档压后台 CPU）。</summary>
+    Throttle
 }
 
 /// <summary>每次干预都必须能回答"动了谁、动了多少、为什么"。没有理由的动作不允许执行。</summary>
@@ -36,6 +40,8 @@ public sealed class ActionRecord
         ActionKind.Preflight => "预检",
         ActionKind.WorkingSetCap => "限额",
         ActionKind.EcoQos => "效率",
+        ActionKind.IoPriority => "磁盘",
+        ActionKind.Throttle => "制动",
         _ => "提示"
     };
 }
@@ -60,6 +66,13 @@ public sealed class Executor
     private DateTime _lastCap = DateTime.MinValue;
     /// <summary>上次设效率模式的时刻。</summary>
     private DateTime _lastEco = DateTime.MinValue;
+    /// <summary>水位分档状态机。</summary>
+    private readonly ThrottleExecutor _throttle = new();
+    /// <summary>线程级磁盘 I/O 优先级调度。</summary>
+    private readonly IoPriorityScheduler _io = new();
+
+    /// <summary>当前制动档位，供 status / throttle 命令查询。</summary>
+    public ThrottleTier CurrentTier => _throttle.Current;
 
     /// <summary>
     /// 已经施加过的优先级，用来避免每轮都重复下发、把日志和界面刷满。
@@ -96,6 +109,12 @@ public sealed class Executor
     {
         ActionResult r = new ActionResult();
 
+        // 先推进水位分档：它决定本轮「有效」的工作集上限与 EcoQoS 开关。
+        // 档位回落时有效值变回用户自己的配置，下面两处会负责把加过的限制解开。
+        double pct = s?.System?.CommitPct ?? 0;
+        _throttle.Advance(s, cfg, r, force);
+        (int capMB, bool eco) = _throttle.Effective(cfg, pct);
+
         SweepPriorities(s, policy, cfg, r, force);
 
         if (policy.TrimBackground)
@@ -104,8 +123,11 @@ public sealed class Executor
         // 限额和效率模式是"性能优化"的两条主线：
         // 限额让后台进程在系统缺内存时能温和地让出空间，
         // 效率模式让它们本来就少占算力。两者都是持续的、可撤销的。
-        ApplyCaps(s, cfg, r, force);
-        ApplyEcoQos(s, cfg, r, force);
+        ApplyCaps(s, cfg, r, force, capMB);
+        ApplyEcoQos(s, cfg, r, force, eco);
+
+        // 磁盘 I/O 优先级只在轻制动及以上生效，水位回落自动还原原值
+        _io.Run(s, cfg, r, force);
 
         return r;
     }
@@ -120,9 +142,30 @@ public sealed class Executor
     /// 低配机上后者明显更划算——因为低配机的瓶颈往往就是磁盘 I/O，
     /// 而清扫制造的正是 I/O 尖峰。
     /// </summary>
-    private void ApplyCaps(Sample s, Config cfg, ActionResult r, bool force)
+    private void ApplyCaps(Sample s, Config cfg, ActionResult r, bool force, int capMB)
     {
-        if (cfg.BackgroundWorkingSetCapMB <= 0) return;
+        if (capMB <= 0)
+        {
+            // 档位回落或用户把限额关了：只解我们自己设过的上限，
+            // 而且必须核对进程实例，防止 PID 复用误伤新进程。
+            foreach (KeyValuePair<int, AppliedRecord> kv in _applied.ToList())
+            {
+                if (kv.Value.WsCap <= 0) continue;
+                if (StartUtcOf(kv.Key) != kv.Value.StartUtc) continue;
+                if (Native.ClearWorkingSetCap(kv.Key, out _))
+                {
+                    kv.Value.WsCap = 0;
+                    r.Actions.Add(new ActionRecord
+                    {
+                        Kind = ActionKind.WorkingSetCap,
+                        Target = kv.Value.Name,
+                        Pid = kv.Key,
+                        Reason = "水位回落，工作集上限已解除"
+                    });
+                }
+            }
+            return;
+        }
         if (!force && (DateTime.UtcNow - _lastCap).TotalSeconds < 30) return;
         _lastCap = DateTime.UtcNow;
 
@@ -135,7 +178,7 @@ public sealed class Executor
             PerfPolicy.Decision d = PerfPolicy.DecideForLimit(
                 p.IsEditor, p.IsProtected, p.IsForeground,
                 p.WorkingSetMB, p.IdleSeconds, p.PrivateMB, availMB,
-                cfg.BackgroundWorkingSetCapMB, cfg.IdleSeconds, cfg.MinTrimMB);
+                capMB, cfg.IdleSeconds, cfg.MinTrimMB);
 
             if (!d.Apply) continue;
 
@@ -185,9 +228,29 @@ public sealed class Executor
     /// 关键：**只对我们自己开过的进程做撤销**。用户本来就在效率模式里
     /// 的程序（比如他自己用任务管理器设的），我们不能替他改回去。
     /// </summary>
-    private void ApplyEcoQos(Sample s, Config cfg, ActionResult r, bool force)
+    private void ApplyEcoQos(Sample s, Config cfg, ActionResult r, bool force, bool eco)
     {
-        if (!cfg.UseEcoQos) return;
+        if (!eco)
+        {
+            // 档位回落时关闭我们开过的效率模式；用户自己开的不动
+            foreach (KeyValuePair<int, AppliedRecord> kv in _applied.ToList())
+            {
+                if (!kv.Value.EcoQos) continue;
+                if (StartUtcOf(kv.Key) != kv.Value.StartUtc) continue;
+                if (Native.SetEcoQos(kv.Key, false, out _))
+                {
+                    kv.Value.EcoQos = false;
+                    r.Actions.Add(new ActionRecord
+                    {
+                        Kind = ActionKind.EcoQos,
+                        Target = kv.Value.Name,
+                        Pid = kv.Key,
+                        Reason = "水位回落，效率模式已关闭"
+                    });
+                }
+            }
+            return;
+        }
         if (!force && (DateTime.UtcNow - _lastEco).TotalSeconds < 60) return;
         _lastEco = DateTime.UtcNow;
 
@@ -289,7 +352,12 @@ public sealed class Executor
             catch { }
         }
         _applied.Clear();
-        ResetCooldowns();
+        _throttle.UndoAll(r);
+        _io.UndoAll(r);
+        _lastTrim = DateTime.MinValue;
+        _lastPriority = DateTime.MinValue;
+        _lastCap = DateTime.MinValue;
+        _lastEco = DateTime.MinValue;
         return r;
     }
 
