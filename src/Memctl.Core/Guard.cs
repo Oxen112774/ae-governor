@@ -418,6 +418,12 @@ public static class Guard
         Safe(rep, "环境预检", () => rep.Items.AddRange(
             EnvCheck.Run(cfg, sample ?? Snapshot.Sample(), gpu ?? GpuProbe.Shared.Sample(null), prefs, rep)));
 
+        // 干扰项体检：后台录制、预读取、杀软扫描、电源计划。
+        // 这些跟 AE 崩溃无关，但跟"机器慢"直接相关。低配机用户往往
+        // 先抱怨卡顿，才想起崩溃，所以放在这里一起看。
+        Safe(rep, "性能干扰项", () => rep.Items.AddRange(
+            Interference.Run(cfg, prefs)));
+
         return rep;
     }
 

@@ -111,6 +111,20 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ConcurrentQueue<(string Title, string Text, ToolTipIcon Icon)> _balloons = new();
     private readonly ConcurrentQueue<Action> _uiActions = new();
 
+    /// <summary>
+    /// 动作气泡（自带按钮的那种）。同一时刻最多一个。
+    ///
+    /// 与上面的系统气泡分开：系统气泡是"告诉你一声"，这个是"给你一个按钮"。
+    /// 两者互不排队——动作气泡优先级更高，出现时会把系统气泡让掉。
+    /// </summary>
+    private ActionBubble _actionBubble;
+
+    /// <summary>动作气泡的冷却与拒绝记账。</summary>
+    private readonly BubbleTracker _bubbleTracker = new();
+
+    /// <summary>待弹的动作气泡。采样线程判断，UI 线程真正弹。</summary>
+    private Actions.Suggestion _pendingBubble;
+
     public TrayContext(bool openPanelNow)
     {
         _cfg = Config.Load();
@@ -162,6 +176,21 @@ internal sealed class TrayContext : ApplicationContext
         tools.DropDownItems.Add(Item("导出诊断报告", ExportDiag));
         _menu.Items.Add(tools);
 
+        // 性能调优单独一个子菜单：这几项会改系统设置，
+        // 得跟"只读的工具"分开摆，用户点的时候心里有数。
+        ToolStripMenuItem perf = new ToolStripMenuItem("性能调优");
+        perf.DropDownItems.Add(Item("查看当前状态", ShowPerfStatus));
+        perf.DropDownItems.Add(Item("关掉后台录制（省 CPU）", () => TuneGameDvr(true)));
+        perf.DropDownItems.Add(Item("停掉预读取（省磁盘）", () => TuneSysMain(true)));
+        perf.DropDownItems.Add(Item("切换到高性能电源计划", () => TunePower(true)));
+        perf.DropDownItems.Add(new ToolStripSeparator());
+        perf.DropDownItems.Add(Item("跑一次性能基线", () => RunBench(false)));
+        perf.DropDownItems.Add(Item("存为基线（改设置前跑）", () => RunBench(true)));
+        perf.DropDownItems.Add(Item("对比基线（改设置后跑）", () => RunBenchCompare()));
+        perf.DropDownItems.Add(new ToolStripSeparator());
+        perf.DropDownItems.Add(Item("全部还原", () => TuneUndo()));
+        _menu.Items.Add(perf);
+
         _menu.Items.Add(new ToolStripSeparator());
         _autoStart = new ToolStripMenuItem("开机自启", null, (_, _) => ToggleAutostart())
         {
@@ -173,6 +202,10 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(_autoStart);
         _menu.Items.Add(Item("打开日志", OpenLog));
         _menu.Items.Add(Item("打开取证包目录", OpenIncidents));
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(Item("检查更新", CheckUpdate));
+        _menu.Items.Add(Item("上报问题（生成脱敏报告）", ShareReportDialog));
+        _menu.Items.Add(Item("使用引导", ShowOnboarding));
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(Item("退出", ExitApp));
 
@@ -214,6 +247,27 @@ internal sealed class TrayContext : ApplicationContext
         _ui.Start();
 
         SyncIntentMenu();
+
+        // 用户之前拒绝过的建议，重启之后也不该再弹一遍。
+        LoadRejectedBubbles();
+
+        // 第一次启动时弹一次引导（可跳过）。
+        // 放在这里而不是构造函数里，是因为托盘图标这时才建好，
+        // 引导窗应该出现在图标已经存在之后——否则用户看到的是
+        // "程序都没起来就弹了个窗"。
+        if (FirstRunForm.ShouldShow(_cfg))
+        {
+            try
+            {
+                FirstRunForm form = new FirstRunForm(_cfg, () => PostUi(OpenPanel));
+                form.FormClosed += (_, _) => FirstRunForm.MarkDone(_cfg);
+                form.Show();
+            }
+            catch (Exception ex)
+            {
+                Log.Write(_cfg.LogPath, "首次引导弹不出来：" + ex.Message);
+            }
+        }
 
         // 自启勾选状态查任务计划的真实结果，不看配置里的标志位
         ThreadPool.QueueUserWorkItem(_ =>
@@ -384,6 +438,9 @@ internal sealed class TrayContext : ApplicationContext
             if (o != null) HandleHealth(o);
             MaybeRepeatEnvCheck();
 
+            // 动作气泡的判断。暂停时也不判断——暂停意味着用户不想被打扰。
+            if (o != null && !_paused) CheckActionBubble(o);
+
             for (int i = 0; i < 4 && _running; i++) Thread.Sleep(500);
         }
     }
@@ -420,8 +477,179 @@ internal sealed class TrayContext : ApplicationContext
     /// <summary>在 UI 线程把待发气泡弹出去。没有待发内容时什么也不做。</summary>
     private void FlushBalloon()
     {
+        // 动作气泡优先：它在屏幕上占着位置，系统气泡就别跟它抢。
+        if (_pendingBubble != null)
+        {
+            Actions.Suggestion s = _pendingBubble;
+            _pendingBubble = null;
+            ShowActionBubble(s);
+            return;
+        }
+
         if (!_balloons.TryDequeue(out var b)) return;
         _icon.ShowBalloonTip(8000, b.Title, b.Text, b.Icon);
+    }
+
+    /// <summary>
+    /// 弹出一个带按钮的动作气泡。
+    ///
+    /// 同一时刻只留一个：新的来了先把旧的关掉。
+    /// 排队的通知会过期——用户看到的是一条已经没意义的建议。
+    /// </summary>
+    private void ShowActionBubble(Actions.Suggestion s)
+    {
+        try
+        {
+            if (_actionBubble != null && !_actionBubble.IsDisposed)
+            {
+                _actionBubble.Close();
+                _actionBubble.Dispose();
+            }
+
+            _actionBubble = new ActionBubble(s, OnBubbleAction, RejectBubble);
+            _actionBubble.Show();
+            _actionBubble.FormClosed += (_, _) => { _actionBubble = null; };
+
+            Log.Write(_cfg.LogPath, "tray 动作气泡：" + s.Title);
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "动作气泡失败：" + ex.Message);
+        }
+    }
+
+    /// <summary>气泡里某个动作执行完了。把结果告诉用户。</summary>
+    private void OnBubbleAction(string message)
+    {
+        PostUi(() =>
+        {
+            // 用系统气泡回报结果：动作气泡已经关掉了，
+            // 但用户需要知道"到底改成功没有"。
+            QueueBalloon("已执行", Clip(message, 240), ToolTipIcon.Info);
+        });
+    }
+
+    /// <summary>
+    /// 用户点了"以后别提醒这个"。记进配置——托盘重启之后也不该再弹。
+    /// </summary>
+    private void RejectBubble(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        _bubbleTracker.Reject(key);
+        try
+        {
+            if (!_cfg.RejectedBubbles.Contains(key)) _cfg.RejectedBubbles.Add(key);
+            _cfg.SaveOrThrow();
+            Log.Write(_cfg.LogPath, "tray 用户拒绝了气泡：" + key);
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "记拒绝失败：" + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 把配置里已拒绝的建议灌进追踪器。托盘启动时做一次。
+    /// </summary>
+    private void LoadRejectedBubbles()
+    {
+        try
+        {
+            foreach (string key in _cfg.RejectedBubbles ?? new List<string>())
+                _bubbleTracker.Reject(key);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 判断该不该弹动作气泡。采样线程调用，只负责判断和入队，
+    /// 真正的窗口操作留给 UI 线程。
+    /// </summary>
+    private void CheckActionBubble(Outcome o)
+    {
+        try
+        {
+            // 用户关掉了动作气泡，就不再判断——省得白算一遍。
+            if (!_cfg.UseActionBubbles) return;
+
+            if (o?.Sample?.Ae == null) return;
+            if (!o.Sample.Ae.Exists) return;
+
+            AEPrefs prefs = null;
+            try { prefs = AEPrefs.Find(_cfg); } catch { }
+
+            double slope = o.Sample.Ae.PrivateSlopeMBps;
+            double commitPct = o.Sample.System != null ? o.Sample.System.CommitPct : 0;
+
+            int mfrCurrent = 0, mfrSuggested = 0;
+            if (prefs != null)
+            {
+                mfrCurrent = ReadMfr(prefs);
+                mfrSuggested = SuggestMfr(mfrCurrent);
+            }
+
+            // 干扰项要不要提示：后台录制开着就算。
+            bool interference = false;
+            try
+            {
+                GuardItem gd = Interference.CheckGameDvr();
+                interference = gd != null && gd.Actual != null && gd.Actual.StartsWith("开着");
+            }
+            catch { }
+
+            Actions.Suggestion s = BubblePolicy.Decide(
+                _cfg, prefs, slope, commitPct, mfrCurrent, mfrSuggested,
+                interference, DateTime.UtcNow, _bubbleTracker);
+
+            if (s != null)
+            {
+                _pendingBubble = s;
+                Log.Write(_cfg.LogPath, $"tray 待弹动作气泡：{s.Title}（斜率 {slope:F0} MB/s，提交 {commitPct:F0}%）");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "动作气泡判断异常：" + ex.Message);
+        }
+    }
+
+    /// <summary>读当前的并发渲染路数。读不到返回 0。</summary>
+    private static int ReadMfr(AEPrefs prefs)
+    {
+        try
+        {
+            string n = prefs.Get("Concurrent Frame Rendering", "Number of Concurrent Frame Renders");
+            if (int.TryParse(n, out int v)) return v;
+        }
+        catch { }
+        return 0;
+    }
+
+    /// <summary>
+    /// 建议的并发路数。
+    ///
+    /// 怎么定这个数：并发路数每加一路，内存峰值大致也加一路。
+    /// 所以建议值按"让并发峰值不超过物理内存的一半"来算——
+    /// 留一半给系统和其它程序，AE 才不会一开就把提交打满。
+    ///
+    /// 读不到物理内存或者算出来比现在还大，就不动。
+    /// </summary>
+    private static int SuggestMfr(int current)
+    {
+        if (current <= 0) return 0;
+        try
+        {
+            Snapshot s = Snapshot.Sample();
+            double physGB = s.TotalGB;
+            if (physGB <= 0) return 0;
+
+            // 一路 4K 渲染大致要 1.5~2 GB，保守按 2 GB 算
+            int maxByMem = (int)(physGB * 0.5 / 2.0);
+            if (maxByMem < 1) maxByMem = 1;
+            if (maxByMem > current) return 0;      // 现在不算多，不该建议改
+            return maxByMem;
+        }
+        catch { return 0; }
     }
 
     private void LogActions(Outcome o)
@@ -470,7 +698,7 @@ internal sealed class TrayContext : ApplicationContext
         // 正好够它刷新，不需要额外的采样定时器。
         if (_mini != null && !_mini.IsDisposed)
         {
-            try { _mini.Update(); }
+            try { _mini.RefreshReadings(); }
             catch (Exception ex) { Log.Write(_cfg.LogPath, "tray 迷你窗刷新异常：" + ex.Message); }
         }
 
@@ -949,6 +1177,250 @@ internal sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>
+    /// 跑一次性能基线。save 为 true 时顺便存下来。
+    ///
+    /// 这个要读写上百 MB 的临时文件，所以放后台跑。
+    /// </summary>
+    private void RunBench(bool save)
+    {
+        RunInBackground("跑性能基线", () =>
+        {
+            Bench.Result res = Bench.Run(_cfg);
+            if (!res.Valid) return "基线跑不了：" + res.Note;
+
+            string path = BenchPath("默认");
+            if (save)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, Bench.Serialize(res), new UTF8Encoding(true));
+            }
+
+            return string.Format(
+                "读回耗时 {0:F1} ms（{1:F1} MB/s）\n" +
+                "写盘耗时 {2:F1} ms（{3:F1} MB/s）\n" +
+                "缺页次数 {4}\n" +
+                "最低可用内存 {5:F0} MB\n" +
+                "提交峰值 {6:F0} MB\n\n" +
+                "{7}",
+                res.ReadMs, res.ReadMBps, res.WriteMs, res.WriteMBps,
+                res.ReadFaults, res.MinAvailMB, res.PeakCommitMB,
+                save ? "已存为基线：" + path
+                     : (string.IsNullOrEmpty(res.Note) ? "" : res.Note));
+        });
+    }
+
+    /// <summary>跑一次基线并和存的那份对比。</summary>
+    private void RunBenchCompare()
+    {
+        RunInBackground("对比性能基线", () =>
+        {
+            string path = BenchPath("默认");
+            Bench.Result before = Bench.Deserialize(path);
+            if (before == null)
+                return "读不到基线文件：\n\n" + path +
+                       "\n\n先在托盘菜单里「存为基线」跑一次，改完设置后再对比。";
+
+            Bench.Result res = Bench.Run(_cfg);
+            if (!res.Valid) return "基线跑不了：" + res.Note;
+
+            return Bench.Compare(before, res);
+        });
+    }
+
+    /// <summary>基线文件路径。托盘与命令行用同一个文件。</summary>
+    private string BenchPath(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) label = "默认";
+        foreach (char c in new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|' })
+            label = label.Replace(c, '_');
+        return Path.Combine(_cfg.ToolDir, "bench-" + label + ".txt");
+    }
+
+    /// <summary>
+    /// 显示当前的性能干扰项状态。
+    /// </summary>
+    private void ShowPerfStatus()
+    {
+        RunInBackground("查看性能状态", () =>
+        {
+            AEPrefs prefs = null;
+            try { prefs = AEPrefs.Find(_cfg); } catch { }
+
+            List<GuardItem> items = Interference.Run(_cfg, prefs);
+            if (items.Count == 0) return "没有可显示的检查结果。";
+
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            foreach (GuardItem it in items)
+            {
+                sb.AppendLine("【" + it.Title + "】");
+                sb.AppendLine("  " + it.Actual);
+                if (!string.IsNullOrEmpty(it.Advice))
+                {
+                    sb.AppendLine();
+                    foreach (string line in it.Advice.Split('\n'))
+                        sb.AppendLine("  " + line.TrimEnd());
+                }
+                sb.AppendLine();
+            }
+            return sb.ToString();
+        });
+    }
+
+    /// <summary>关掉后台录制。</summary>
+    private void TuneGameDvr(bool enable)
+    {
+        RunInBackground("关闭后台录制", () =>
+        {
+            Tuner.Result r = Tuner.DisableGameDvr(_cfg);
+            if (r.Ok) { try { _cfg.SaveOrThrow(); } catch { } }
+            return (r.Ok ? "已完成：" : "未完成：") + r.Title + "\n\n" + r.Message;
+        });
+    }
+
+    /// <summary>停掉 SysMain 预读取。</summary>
+    private void TuneSysMain(bool enable)
+    {
+        RunInBackground("停用预读取", () =>
+        {
+            Tuner.Result r = Tuner.DisableSysMain(_cfg);
+            if (r.Ok) { try { _cfg.SaveOrThrow(); } catch { } }
+            return (r.Ok ? "已完成：" : "未完成：") + r.Title + "\n\n" + r.Message;
+        });
+    }
+
+    /// <summary>切到高性能电源计划。</summary>
+    private void TunePower(bool enable)
+    {
+        RunInBackground("切换电源计划", () =>
+        {
+            Tuner.Result r = Tuner.SetPowerPlan(_cfg, "high");
+            if (r.Ok) { try { _cfg.SaveOrThrow(); } catch { } }
+            return (r.Ok ? "已完成：" : "未完成：") + r.Title + "\n\n" + r.Message;
+        });
+    }
+
+    /// <summary>还原所有性能调整。</summary>
+    private void TuneUndo()
+    {
+        RunInBackground("还原性能调整", () =>
+        {
+            List<Tuner.Result> list = Tuner.Undo(_cfg);
+            try { _cfg.SaveOrThrow(); } catch { }
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            foreach (Tuner.Result r in list)
+                sb.AppendLine((r.Ok ? "[完成] " : "[未完成] ") + r.Title + "：" + r.Message);
+            return sb.ToString();
+        });
+    }
+
+    /// <summary>
+    /// 随时打开使用引导。
+    ///
+    /// 用户跳过之后，这里是唯一的入口——所以它必须一直在，
+    /// 不能因为"已经看过"就藏起来。
+    /// </summary>
+    private void ShowOnboarding()
+    {
+        try
+        {
+            FirstRunForm form = new FirstRunForm(_cfg, () => PostUi(OpenPanel));
+            form.FormClosed += (_, _) => FirstRunForm.MarkDone(_cfg);
+            form.Show();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("引导窗口开不出来：" + ex.Message, "memctl",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>
+    /// 检查更新。
+    ///
+    /// 先查再问——用户点了才去动网络，不会莫名其妙开始下载。
+    /// 查到新版后弹窗问要不要装，不装也完全没影响。
+    /// </summary>
+    private void CheckUpdate()
+    {
+        RunInBackground("检查更新", () =>
+        {
+            string current = UpdateRunner.CurrentVersion();
+            UpdateRunner.Repo repo = new UpdateRunner.Repo();
+
+            UpdateRunner.Outcome o = UpdateRunner.Check(_cfg, repo, current);
+            if (!o.HasUpdate) return o.Message;
+
+            string notes = Updater.DescribeAvailable(current, o.LatestVersion, o.ReleaseNotes);
+
+            // 找到要替换的 exe 和安装目录
+            string exePath = Application.ExecutablePath;
+            string installDir = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory;
+            string exeName = Path.GetFileName(exePath);
+
+            DialogResult dr = MessageBox.Show(
+                notes + "\n\n要现在下载并安装吗？",
+                "memctl · 有新版本",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+            if (dr != DialogResult.Yes) return "好，先不更新。随时可以再来。";
+
+            UpdateRunner.Outcome res = UpdateRunner.Run(_cfg, repo, current, installDir, exeName,
+                msg => Log.Write(_cfg.LogPath, "更新：" + msg));
+
+            if (!res.Ok)
+                return "更新没完成：\n\n" + res.Message +
+                       (string.IsNullOrEmpty(res.Detail) ? "" : "\n\n" + res.Detail);
+
+            // 脚本会等托盘退出后替换文件并重新启动。
+            // 这里主动退出，不然脚本要一直等。
+            PostUi(() => ExitApp());
+            return res.Message + "\n\n" + (res.Detail ?? "");
+        });
+    }
+
+    /// <summary>
+    /// 上报问题：生成脱敏报告并打开 GitHub Issues 的新页面。
+    ///
+    /// **不上传任何东西。** 只是把报告放进剪贴板并打开一个预填的页面，
+    /// 用户自己看一眼、自己点提交——他可以改完再发，也可以不发。
+    /// 这是这个项目隐私立场的最后一环：连"帮你上传"都不做。
+    /// </summary>
+    private void ShareReportDialog()
+    {
+        RunInBackground("生成报告", () =>
+        {
+            GuardState last = null;
+            try { last = Guard.ReadState(_cfg); } catch { }
+
+            ShareReport.Snapshot s = ShareCollector.Collect(_cfg, last);
+            string text = ShareReport.BuildText(s);
+
+            // 复制到剪贴板。
+            // 后台线程是 MTA，Clipboard 在 MTA 下会抛异常——失败也不影响
+            // 用户（页面已经打开，报告文本在页面里）。
+            bool copied = false;
+            try { Clipboard.SetText(text); copied = true; }
+            catch { }
+
+            string url = "https://github.com/Oxen112774/ae-governor/issues/new?title=" +
+                         Uri.EscapeDataString("崩溃报告") +
+                         "&body=" + Uri.EscapeDataString(text);
+
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url)
+                { UseShellExecute = true });
+            }
+            catch { }
+
+            return (copied ? "报告已复制到剪贴板，也已经打开了 GitHub 的新问题页面。\n\n"
+                           : "已经打开了 GitHub 的新问题页面，报告填在里面。\n\n") +
+                   "**请自己看一眼再提交**——里面有你的机器配置（内存、CPU、AE 版本），" +
+                   "虽然路径和用户名已经脱敏，但发出去之前你有权再改一遍。\n\n" +
+                   "不想发到公开的地方也行：把报告复制下来发给需要帮你看的人就行。";
+        });
+    }
+
+    /// <summary>
     /// 后台跑一段可能很慢的活，做完再回 UI 线程弹窗。
     /// 返回值就是要显示的正文；异常会被兜住并显示出来。
     /// </summary>
@@ -980,6 +1452,7 @@ internal sealed class TrayContext : ApplicationContext
         _ui.Stop();
         try { _panel?.Dispose(); } catch { }
         try { _mini?.Dispose(); } catch { }
+        try { _actionBubble?.Close(); _actionBubble?.Dispose(); } catch { }
         try { _showEvent?.Dispose(); } catch { }
         _icon.Visible = false;
         _icon.Dispose();

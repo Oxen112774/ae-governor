@@ -1,0 +1,26 @@
+{
+  "id": "light-1080p",
+  "name": "对照 · 1080p 8bpc · 常规剪辑",
+  "note": "对照组：内存宽裕、斜率很低、后台进程也都在活动。这一档不该弹气泡，也不该对任何进程限额或降频。",
+  "totalGB": 16,
+  "availPhysMB": 5600,
+  "commitPct": 45,
+  "ae": {
+    "uptimeSeconds": 900,
+    "processCount": 1,
+    "cpuPercent": 14,
+    "privateMB": 2100,
+    "workingSetMB": 1500,
+    "foreground": true,
+    "privateSlopeMBps": 6
+  },
+  "project": { "width": 1920, "height": 1080, "depth": 8, "fps": 30, "layers": 24 },
+  "mfrCurrent": 2,
+  "mfrSuggested": 2,
+  "interferenceWarn": false,
+  "background": [
+    { "name": "chrome", "workingSetMB": 1420, "committedMB": 1680, "idleSeconds": 8, "isForeground": false, "isProtected": false, "isEditor": false },
+    { "name": "explorer", "workingSetMB": 210, "committedMB": 240, "idleSeconds": 12, "isForeground": false, "isProtected": false, "isEditor": false }
+  ],
+  "load": { "targetMB": 400, "stepMB": 100, "stepSeconds": 2, "holdSeconds": 10, "children": 0, "writeMBPerStep": 0 }
+}

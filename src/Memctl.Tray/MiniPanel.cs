@@ -227,8 +227,13 @@ internal sealed class MiniPanel : Form
             Palette.Dim, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
     }
 
-    /// <summary>刷新读数。由托盘的 UI 定时器调用。</summary>
-    public void Update()
+    /// <summary>
+    /// 刷新读数。由托盘的 UI 定时器调用。
+    ///
+    /// 方法名不叫 Update：Control 已经有 Update() 了，同名会遮蔽基类成员，
+    /// 编译器会警告，而且以后想调基类的刷新就得先写 base.Update()，容易忘。
+    /// </summary>
+    public void RefreshReadings()
     {
         Outcome o = _latest?.Invoke();
         if (o?.Sample == null) { Invalidate(); return; }

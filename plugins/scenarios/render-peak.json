@@ -1,0 +1,27 @@
+{
+  "id": "render-peak",
+  "name": "渲染峰值 · 32GB · 4K 16bpc · 5 路子进程",
+  "note": "多帧渲染阶段：进程数 >= 2 是硬证据，阶段判定应落在 Rendering，预算应提示位深与并发。",
+  "totalGB": 32,
+  "availPhysMB": 980,
+  "commitPct": 86,
+  "ae": {
+    "uptimeSeconds": 600,
+    "processCount": 5,
+    "cpuPercent": 92,
+    "privateMB": 21400,
+    "workingSetMB": 16800,
+    "foreground": false,
+    "privateSlopeMBps": 98
+  },
+  "project": { "width": 3840, "height": 2160, "depth": 16, "fps": 30, "layers": 55 },
+  "mfrCurrent": 5,
+  "mfrSuggested": 3,
+  "interferenceWarn": false,
+  "background": [
+    { "name": "chrome", "workingSetMB": 2100, "committedMB": 2400, "idleSeconds": 1200, "isForeground": false, "isProtected": false, "isEditor": false },
+    { "name": "JianyingPro", "workingSetMB": 1600, "committedMB": 1900, "idleSeconds": 2400, "isForeground": false, "isProtected": false, "isEditor": false },
+    { "name": "msedge", "workingSetMB": 890, "committedMB": 1020, "idleSeconds": 300, "isForeground": false, "isProtected": false, "isEditor": false }
+  ],
+  "load": { "targetMB": 3000, "stepMB": 250, "stepSeconds": 2, "holdSeconds": 24, "children": 2, "writeMBPerStep": 0 }
+}

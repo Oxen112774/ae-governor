@@ -9,7 +9,11 @@ public enum ActionKind
     MemoryPriority,
     CpuPriority,
     Notice,
-    Preflight
+    Preflight,
+    /// <summary>给后台进程设了工作集上限。</summary>
+    WorkingSetCap,
+    /// <summary>把后台进程切到了效率模式。</summary>
+    EcoQos
 }
 
 /// <summary>每次干预都必须能回答"动了谁、动了多少、为什么"。没有理由的动作不允许执行。</summary>
@@ -30,6 +34,8 @@ public sealed class ActionRecord
         ActionKind.MemoryPriority => "优先级",
         ActionKind.CpuPriority => "CPU",
         ActionKind.Preflight => "预检",
+        ActionKind.WorkingSetCap => "限额",
+        ActionKind.EcoQos => "效率",
         _ => "提示"
     };
 }
@@ -50,6 +56,10 @@ public sealed class Executor
 {
     private DateTime _lastTrim = DateTime.MinValue;
     private DateTime _lastPriority = DateTime.MinValue;
+    /// <summary>上次设工作集上限的时刻。限额比优先级更"重"，冷却给得长些。</summary>
+    private DateTime _lastCap = DateTime.MinValue;
+    /// <summary>上次设效率模式的时刻。</summary>
+    private DateTime _lastEco = DateTime.MinValue;
 
     /// <summary>
     /// 已经施加过的优先级，用来避免每轮都重复下发、把日志和界面刷满。
@@ -68,12 +78,18 @@ public sealed class Executor
         public string Name;
         /// <summary>进程启动时刻（UTC）。读不到时为 null，此时退化为只比进程名。</summary>
         public DateTime? StartUtc;
+        /// <summary>已经设过的工作集上限（字节）。0 表示没设过。</summary>
+        public long WsCap;
+        /// <summary>是不是我们把它切到效率模式了。只有我们动过的才在撤销时动它。</summary>
+        public bool EcoQos;
     }
 
     public void ResetCooldowns()
     {
         _lastTrim = DateTime.MinValue;
         _lastPriority = DateTime.MinValue;
+        _lastCap = DateTime.MinValue;
+        _lastEco = DateTime.MinValue;
     }
 
     public ActionResult Run(Sample s, Phase phase, PhasePolicy policy, Config cfg, bool force = false)
@@ -85,6 +101,195 @@ public sealed class Executor
         if (policy.TrimBackground)
             TrimIdle(s, policy, cfg, r, force);
 
+        // 限额和效率模式是"性能优化"的两条主线：
+        // 限额让后台进程在系统缺内存时能温和地让出空间，
+        // 效率模式让它们本来就少占算力。两者都是持续的、可撤销的。
+        ApplyCaps(s, cfg, r, force);
+        ApplyEcoQos(s, cfg, r, force);
+
+        return r;
+    }
+
+    /// <summary>
+    /// 给后台进程设工作集上限。
+    ///
+    /// 与周期性清扫的分工：
+    /// - 清扫是"现在就把它腾干净"，代价是它稍后要重读一遍磁盘；
+    /// - 限额是"你最多只能占这么多"，平时不动，缺内存时才裁。
+    ///
+    /// 低配机上后者明显更划算——因为低配机的瓶颈往往就是磁盘 I/O，
+    /// 而清扫制造的正是 I/O 尖峰。
+    /// </summary>
+    private void ApplyCaps(Sample s, Config cfg, ActionResult r, bool force)
+    {
+        if (cfg.BackgroundWorkingSetCapMB <= 0) return;
+        if (!force && (DateTime.UtcNow - _lastCap).TotalSeconds < 30) return;
+        _lastCap = DateTime.UtcNow;
+
+        double availMB = s.System != null ? s.System.AvailGB * 1024.0 : 0;
+
+        foreach (ProcEntry p in s.Procs)
+        {
+            if (p.Pid <= 4) continue;
+
+            PerfPolicy.Decision d = PerfPolicy.DecideForLimit(
+                p.IsEditor, p.IsProtected, p.IsForeground,
+                p.WorkingSetMB, p.IdleSeconds, p.PrivateMB, availMB,
+                cfg.BackgroundWorkingSetCapMB, cfg.IdleSeconds, cfg.MinTrimMB);
+
+            if (!d.Apply) continue;
+
+            // 已经设过同样的上限就别重复下发。
+            if (_applied.TryGetValue(p.Pid, out var cur) && cur.WsCap == d.CapBytes &&
+                IsSameInstance(p.Pid, p.Name, cur.StartUtc))
+                continue;
+
+            if (!Native.SetWorkingSetCap(p.Pid, d.CapBytes, out string err))
+            {
+                // 设不上就记一笔，但不刷屏——权限不足在低权限下是常态。
+                r.Actions.Add(new ActionRecord
+                {
+                    Kind = ActionKind.WorkingSetCap,
+                    Target = p.Name,
+                    Pid = p.Pid,
+                    MB = p.WorkingSetMB,
+                    Ok = false,
+                    Reason = "限额失败：" + err
+                });
+                continue;
+            }
+
+            if (!_applied.TryGetValue(p.Pid, out cur)) cur = new AppliedRecord();
+            cur.WsCap = d.CapBytes;
+            cur.Name = p.Name;
+            cur.StartUtc = StartUtcOf(p.Pid);
+            _applied[p.Pid] = cur;
+
+            r.Actions.Add(new ActionRecord
+            {
+                Kind = ActionKind.WorkingSetCap,
+                Target = p.Name,
+                Pid = p.Pid,
+                MB = p.WorkingSetMB,
+                Reason = d.Reason
+            });
+        }
+    }
+
+    /// <summary>
+    /// 给后台程序开效率模式（EcoQoS）。
+    ///
+    /// 与降 CPU 优先级的区别：优先级只改调度顺序，EcoQoS 真的让 CPU
+    /// 少给它算力（挪到能效核、降频）。对"挂着但用不着快"的程序更管用。
+    ///
+    /// 关键：**只对我们自己开过的进程做撤销**。用户本来就在效率模式里
+    /// 的程序（比如他自己用任务管理器设的），我们不能替他改回去。
+    /// </summary>
+    private void ApplyEcoQos(Sample s, Config cfg, ActionResult r, bool force)
+    {
+        if (!cfg.UseEcoQos) return;
+        if (!force && (DateTime.UtcNow - _lastEco).TotalSeconds < 60) return;
+        _lastEco = DateTime.UtcNow;
+
+        foreach (ProcEntry p in s.Procs)
+        {
+            if (p.Pid <= 4) continue;
+
+            PerfPolicy.Decision d = PerfPolicy.DecideForEcoQos(
+                p.IsEditor, p.IsProtected, p.IsForeground,
+                p.WorkingSetMB, p.IdleSeconds, cfg.IdleSeconds, cfg.MinTrimMB);
+
+            if (!d.Apply) continue;
+
+            if (_applied.TryGetValue(p.Pid, out var cur) && cur.EcoQos &&
+                IsSameInstance(p.Pid, p.Name, cur.StartUtc))
+                continue;
+
+            // 先问一句它本来是不是效率模式。是的话我们就不该插手。
+            if (Native.GetEcoQos(p.Pid, out bool already) && already) continue;
+
+            if (!Native.SetEcoQos(p.Pid, true, out string err))
+            {
+                r.Actions.Add(new ActionRecord
+                {
+                    Kind = ActionKind.EcoQos,
+                    Target = p.Name,
+                    Pid = p.Pid,
+                    Ok = false,
+                    Reason = "效率模式设置失败：" + err
+                });
+                continue;
+            }
+
+            if (!_applied.TryGetValue(p.Pid, out cur)) cur = new AppliedRecord();
+            cur.EcoQos = true;
+            cur.Name = p.Name;
+            cur.StartUtc = StartUtcOf(p.Pid);
+            _applied[p.Pid] = cur;
+
+            r.Actions.Add(new ActionRecord
+            {
+                Kind = ActionKind.EcoQos,
+                Target = p.Name,
+                Pid = p.Pid,
+                MB = p.WorkingSetMB,
+                Reason = d.Reason
+            });
+        }
+    }
+
+    /// <summary>
+    /// 撤销我们施加过的所有干预。
+    ///
+    /// 只动"我们动过"的：优先级、限额、效率模式都记在 _applied 里，
+    /// 进程已经不在了（PID 复用风险）或者本来就是那个状态，就不动。
+    /// </summary>
+    public ActionResult UndoAll(Config cfg)
+    {
+        ActionResult r = new ActionResult();
+        foreach (KeyValuePair<int, AppliedRecord> kv in _applied)
+        {
+            int pid = kv.Key;
+            AppliedRecord rec = kv.Value;
+
+            try
+            {
+                if (rec.Mem != 0)
+                {
+                    if (Native.SetMemoryPriority(pid, Native.MEMORY_PRIORITY_NORMAL, out _))
+                        r.Actions.Add(new ActionRecord
+                        {
+                            Kind = ActionKind.MemoryPriority,
+                            Target = rec.Name,
+                            Pid = pid,
+                            Reason = "内存优先级还原为正常"
+                        });
+                }
+                if (rec.Cpu != 0)
+                    Native.SetPriority(pid, Native.NORMAL_PRIORITY_CLASS, out _);
+
+                if (rec.WsCap > 0 && Native.ClearWorkingSetCap(pid, out string capErr))
+                    r.Actions.Add(new ActionRecord
+                    {
+                        Kind = ActionKind.WorkingSetCap,
+                        Target = rec.Name,
+                        Pid = pid,
+                        Reason = "工作集上限已解除"
+                    });
+
+                if (rec.EcoQos && Native.SetEcoQos(pid, false, out _))
+                    r.Actions.Add(new ActionRecord
+                    {
+                        Kind = ActionKind.EcoQos,
+                        Target = rec.Name,
+                        Pid = pid,
+                        Reason = "效率模式已关闭（ControlMask 与 StateMask 都已归零，交还系统托管）"
+                    });
+            }
+            catch { }
+        }
+        _applied.Clear();
+        ResetCooldowns();
         return r;
     }
 

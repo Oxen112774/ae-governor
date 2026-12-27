@@ -55,6 +55,14 @@ internal static class Program
                     return CmdPreflight();
                 case "guard":
                     return CmdGuard(flags.Contains("fix"));
+                case "tune":
+                    return CmdTune(flags, rawArgs.Skip(1).ToArray());
+                case "bench":
+                    return CmdBench(rawArgs.Skip(1).ToArray());
+                case "report":
+                    return CmdReport(rawArgs.Skip(1).ToArray());
+                case "update":
+                    return CmdUpdate(rawArgs.Skip(1).ToArray());
                 case "blackbox":
                     return CmdBlackbox(flags);
                 case "budget":
@@ -124,6 +132,16 @@ internal static class Program
         Console.WriteLine("  memctl trim [--with-editor]   立刻回收一轮");
         Console.WriteLine("  memctl preflight              渲染前预检，有阻断项返回非零");
         Console.WriteLine("  memctl guard [--fix]          AE 崩溃风险体检；--fix 只修可安全回退的项");
+        Console.WriteLine("  memctl tune                   性能调优：查干扰项，可改后台录制 / 预读取 / 电源计划");
+        Console.WriteLine("     --gamedvr / --sysmain      关掉后台录制 / 停掉预读取");
+        Console.WriteLine("     --power <high|balanced|saver>  切电源计划");
+        Console.WriteLine("     --undo                     全部还原");
+        Console.WriteLine("  memctl report                 崩溃现场摘要（已脱敏，可直接分享）");
+        Console.WriteLine("     --json                     结构化格式，将来入库检索用");
+        Console.WriteLine("     --save                     存成文件");
+        Console.WriteLine("  memctl bench                  性能基线：量一次当前机器的余量");
+        Console.WriteLine("     --save [名称]               存为基线（改设置之前跑）");
+        Console.WriteLine("     --compare [名称]            和基线对比（改设置之后跑）");
         Console.WriteLine("  memctl blackbox [--tail=N] [--pack] [--open]");
         Console.WriteLine("                                黑匣子滚动日志与异常退出取证包");
         Console.WriteLine("  memctl budget [--w= --h= --depth= --fps= --layers=]");
@@ -318,6 +336,354 @@ internal static class Program
     /// 崩溃风险体检。等级与建议都由 Guard 给出，这一层只负责排版——
     /// 判断放在 Core 里，CLI 与托盘才不会各说一套。
     /// </summary>
+    /// <summary>
+    /// 性能调优命令。
+    ///
+    /// 分三种动作：
+    ///   --list        只看现状与建议，不改任何东西
+    ///   --gamedvr     关掉 Windows 后台录制
+    ///   --sysmain     停掉 SysMain 预读取
+    ///   --power <high|balanced|saver>  切电源计划
+    ///   --undo        全部还原
+    ///
+    /// 每项改动都记下原值在 Saved 里，可以原样还原。
+    /// 这是这个项目一贯的做法：改系统之前先存快照，改完能退回去。
+    /// </summary>
+    private static int CmdTune(HashSet<string> flags, string[] args)
+    {
+        bool undo = flags.Contains("undo");
+        bool list = flags.Contains("list") || (!undo && flags.Count == 0);
+
+        Console.WriteLine();
+        Report.Report.Head("性能调优");
+        Report.Report.Rule();
+
+        AEPrefs prefs = null;
+        try { prefs = AEPrefs.Find(_cfg); } catch { }
+
+        if (undo)
+        {
+            UndoTune();
+            return 0;
+        }
+
+        // 显示现状
+        Console.WriteLine("  当前状态");
+        foreach (GuardItem it in Interference.Run(_cfg, prefs))
+        {
+            Console.Write("  [");
+            Console.ForegroundColor = GuardColor(it.Level);
+            Console.Write(it.LevelText);
+            Console.ResetColor();
+            Console.WriteLine("] " + it.Title);
+            Console.WriteLine(Wrap("   实测  " + it.Actual, 66, "         "));
+            if (!string.IsNullOrEmpty(it.Advice))
+                Console.WriteLine(Wrap("   建议  " + it.Advice, 66, "         "));
+            Console.WriteLine();
+        }
+
+        if (list)
+        {
+            Console.WriteLine("  可执行的调整");
+            Report.Report.Rule();
+            Console.WriteLine("     --gamedvr            关掉 Windows 后台录制（剪片子用不到）");
+            Console.WriteLine("     --sysmain            停掉 SysMain 预读取（固态盘上更划算）");
+            Console.WriteLine("     --power <方案>       切电源计划：high / balanced / saver");
+            Console.WriteLine("     --undo               全部还原");
+            Console.WriteLine();
+            Console.WriteLine("  这些改动都可逆。执行后用 memctl tune --undo 还原。");
+            Console.WriteLine();
+            return 0;
+        }
+
+        // ── 执行具体调整 ──
+        bool any = false;
+
+        if (flags.Contains("gamedvr")) { any = true; ApplyGameDvr(); }
+        if (flags.Contains("sysmain")) { any = true; ApplySysMain(); }
+
+        string power = ArgValue(args, "power");
+        if (power != null) { any = true; ApplyPowerPlan(power); }
+
+        if (!any)
+        {
+            Console.WriteLine("  没有指定要调整的项：--gamedvr / --sysmain / --power <方案> / --undo");
+            Console.WriteLine();
+            return 1;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("  提示：想知道这些调整有没有用，跑一次性能基线对比：");
+        Console.WriteLine("     memctl bench --save 优化前");
+        Console.WriteLine("     memctl bench --compare 优化后");
+        Console.WriteLine();
+        return 0;
+    }
+
+    /// <summary>
+    /// 关掉后台录制。
+    ///
+    /// 改的是 HKCU（当前用户），不需要管理员权限。
+    /// 原值先记进 Saved——分不清"原本就没有这个值"和"原本是 1"，
+    /// 还原时就还原不对。
+    /// </summary>
+    /// <summary>
+    /// 关掉后台录制。真正的实现在 Core 的 Tuner 里，
+    /// 托盘菜单走的是同一份——两边不会给出不同答案。
+    /// </summary>
+    private static void ApplyGameDvr()
+    {
+        Tuner.Result r = Tuner.DisableGameDvr(_cfg);
+        PrintTuneResult(r);
+        if (r.Ok) _cfg.SaveOrThrow();
+    }
+
+    /// <summary>停掉 SysMain 预读取。</summary>
+    private static void ApplySysMain()
+    {
+        Tuner.Result r = Tuner.DisableSysMain(_cfg);
+        PrintTuneResult(r);
+        if (r.Ok) _cfg.SaveOrThrow();
+    }
+
+    /// <summary>切电源计划。</summary>
+    private static void ApplyPowerPlan(string which)
+    {
+        Tuner.Result r = Tuner.SetPowerPlan(_cfg, which);
+        PrintTuneResult(r);
+        if (r.Ok) _cfg.SaveOrThrow();
+    }
+
+    /// <summary>还原所有 tune 改过的东西。</summary>
+    private static void UndoTune()
+    {
+        foreach (Tuner.Result r in Tuner.Undo(_cfg))
+            PrintTuneResult(r);
+        _cfg.SaveOrThrow();
+    }
+
+    /// <summary>打印一条调整结果。</summary>
+    private static void PrintTuneResult(Tuner.Result r)
+    {
+        Console.ForegroundColor = r.Ok ? ConsoleColor.Green : ConsoleColor.Yellow;
+        Console.WriteLine((r.Ok ? "  [完成] " : "  [未完成] ") + r.Title);
+        Console.ResetColor();
+        if (!string.IsNullOrEmpty(r.Message))
+            Console.WriteLine(Wrap("         " + r.Message, 66, "         "));
+    }
+
+    /// <summary>
+    /// 性能基线命令。
+    ///
+    ///   memctl bench            跑一次，打印结果
+    ///   memctl bench --save 名称   跑一次并存下来（作为"优化前"的基线）
+    ///   memctl bench --compare 名称  跑一次，和存的那份对比
+    ///
+    /// 对比时只有差异超过 5% 才给结论，否则说"看不出差别"。
+    /// 这是这个项目的底线：宁可说没测出来，也不给用户看噪声。
+    /// </summary>
+    /// <summary>
+    /// 自动更新。
+    ///
+    ///   memctl update --check     只看有没有新版
+    ///   memctl update             下载、校验、替换、重新启动
+    ///
+    /// 替换的机制：正在运行的 exe 被系统锁着，覆盖不了也删不掉。
+    /// 所以下载完写一个 cmd 脚本，让它等程序退出后做替换——脚本靠
+    /// 同卷重命名绕开文件锁。
+    ///
+    /// **只读公开的 GitHub Releases API，一个字节都不往回传。**
+    /// </summary>
+    private static int CmdUpdate(string[] args)
+    {
+        bool checkOnly = false;
+        foreach (string a in args)
+            if (a.TrimStart('-').Equals("check", StringComparison.OrdinalIgnoreCase)) checkOnly = true;
+
+        string current = UpdateRunner.CurrentVersion();
+        UpdateRunner.Repo repo = new UpdateRunner.Repo();
+
+        Console.WriteLine();
+        Report.Report.Head("检查更新");
+        Report.Report.Rule();
+        Console.WriteLine("  当前版本  " + current);
+        Console.WriteLine("  更新来源  " + repo.Full + "（GitHub Releases，只读取）");
+        Console.WriteLine();
+
+        if (checkOnly)
+        {
+            UpdateRunner.Outcome o = UpdateRunner.Check(_cfg, repo, current);
+            Console.WriteLine("  " + o.Message);
+            if (o.HasUpdate && !string.IsNullOrEmpty(o.ReleaseNotes))
+            {
+                Console.WriteLine();
+                Console.WriteLine(Updater.DescribeAvailable(current, o.LatestVersion, o.ReleaseNotes));
+            }
+            Console.WriteLine();
+            return 0;
+        }
+
+        // 找程序目录与要替换的可执行文件。
+        // CLI 自己就是被替换的对象之一，但 CLI 通常是一次性运行的——
+        // 真正需要重启的是托盘。所以这里替换的是「程序目录里的全部文件」，
+        // 由脚本统一处理，托盘那边会自己重启。
+        string installDir = AppContext.BaseDirectory;
+        string exeName = "memctl-tray.exe";
+
+        UpdateRunner.Outcome res = UpdateRunner.Run(_cfg, repo, current, installDir, exeName,
+            msg => Console.WriteLine("  " + msg));
+
+        Console.WriteLine();
+        if (!res.Ok)
+        {
+            Console.WriteLine("  [未完成] " + res.Message);
+            if (!string.IsNullOrEmpty(res.Detail))
+                Console.WriteLine("  " + res.Detail);
+            Console.WriteLine();
+            return 1;
+        }
+
+        Console.WriteLine("  [完成] " + res.Message);
+        if (!string.IsNullOrEmpty(res.Detail))
+            Console.WriteLine("  " + res.Detail);
+        Console.WriteLine();
+        return 0;
+    }
+
+    /// <summary>
+    /// 生成可分享的崩溃现场摘要。
+    ///
+    ///   memctl report              打印文本版（能直接贴论坛）
+    ///   memctl report --json       输出 JSON（将来入库检索用）
+    ///   memctl report --save       存成文件
+    ///
+    /// 跟 blackbox --pack 的区别：那个是完整取证包，含路径和日志，
+    /// 适合给需要深挖的人；这个是脱敏摘要，适合公开分享。
+    /// 两者定位不同，不是替代关系。
+    /// </summary>
+    private static int CmdReport(string[] args)
+    {
+        bool json = false, save = false;
+        foreach (string a in args)
+        {
+            string t = a.TrimStart('-');
+            if (t.Equals("json", StringComparison.OrdinalIgnoreCase)) json = true;
+            if (t.Equals("save", StringComparison.OrdinalIgnoreCase)) save = true;
+        }
+
+        GuardState last = null;
+        try { last = Guard.ReadState(_cfg); } catch { }
+
+        ShareReport.Snapshot s = ShareCollector.Collect(_cfg, last);
+
+        string body = json ? ShareReport.BuildJson(s) : ShareReport.BuildText(s);
+
+        if (save)
+        {
+            try
+            {
+                Directory.CreateDirectory(_cfg.ToolDir);
+                string path = Path.Combine(_cfg.ToolDir,
+                    "report-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + (json ? ".json" : ".txt"));
+                File.WriteAllText(path, body, new UTF8Encoding(true));
+                Console.WriteLine("已保存：" + path);
+                Console.WriteLine();
+                Console.WriteLine(body);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("保存失败：" + Errors.Friendly(ex));
+                return 1;
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine(body);
+        Console.WriteLine();
+        return 0;
+    }
+
+    private static int CmdBench(string[] args)
+    {
+        bool save = false;
+        string label = null;
+        bool compare = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i].TrimStart('-');
+            if (a.Equals("save", StringComparison.OrdinalIgnoreCase)) { save = true; continue; }
+            if (a.Equals("compare", StringComparison.OrdinalIgnoreCase)) { compare = true; continue; }
+            if (a.StartsWith("save=", StringComparison.OrdinalIgnoreCase)) { save = true; label = a.Substring(5); continue; }
+            if (a.StartsWith("compare=", StringComparison.OrdinalIgnoreCase)) { compare = true; label = a.Substring(8); continue; }
+        }
+
+        Console.WriteLine();
+        Report.Report.Head("性能基线");
+        Report.Report.Rule();
+        Console.WriteLine("  正在准备测试数据（这会读写约 192 MB 临时文件）...");
+
+        Bench.Result res = Bench.Run(_cfg);
+        if (!res.Valid)
+        {
+            Console.WriteLine("  [失败] " + res.Note);
+            return 1;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"  数据总量    {res.TotalBytes / 1048576.0:F0} MB");
+        Console.WriteLine($"  写盘耗时    {res.WriteMs:F1} ms   （{res.WriteMBps:F1} MB/s）");
+        Console.WriteLine($"  读回耗时    {res.ReadMs:F1} ms   （{res.ReadMBps:F1} MB/s）");
+        Console.WriteLine($"  缺页次数    {res.ReadFaults}");
+        Console.WriteLine($"  最低可用内存 {res.MinAvailMB:F0} MB");
+        Console.WriteLine($"  提交峰值    {res.PeakCommitMB:F0} MB");
+        if (!string.IsNullOrEmpty(res.Note))
+            Console.WriteLine("  注意  " + res.Note);
+
+        string path = BenchPath(label);
+        if (save)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, Bench.Serialize(res));
+                Console.WriteLine();
+                Console.WriteLine("  [已保存] " + path);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("  [失败] 保存不了：" + ex.Message);
+            }
+        }
+        else if (compare)
+        {
+            Bench.Result before = Bench.Deserialize(path);
+            if (before == null)
+            {
+                Console.WriteLine();
+                Console.WriteLine("  [失败] 读不到基线：" + path);
+                Console.WriteLine("         先跑 memctl bench --save <名称> 存一份，再改设置，然后跑 --compare。");
+                return 1;
+            }
+            Console.WriteLine();
+            Console.WriteLine(Bench.Compare(before, res));
+        }
+
+        Console.WriteLine();
+        return 0;
+    }
+
+    /// <summary>基线文件路径。给定名称时用名称，不给就用"默认"。</summary>
+    private static string BenchPath(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) label = "默认";
+        // 文件名里去掉路径分隔符，防止 label 里带路径把文件写到别处
+        foreach (char c in new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|' })
+            label = label.Replace(c, '_');
+        return Path.Combine(_cfg.ToolDir, "bench-" + label + ".txt");
+    }
+
     private static int CmdGuard(bool fix)
     {
         GuardReport rep = Guard.Run(_cfg);

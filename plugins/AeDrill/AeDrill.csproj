@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <Version>1.4.0</Version>
+    <RootNamespace>memctl.Drill</RootNamespace>
+
+    <!--
+      故意编成 AfterFX.exe。
+
+      memctl 认 AE 靠的是进程名 AfterFX（见 Probes.cs / Config.IsEditor），
+      这样这个测试靶子才能走完整条真实链路：阶段判定 → 保护名单 →
+      气泡触发条件 → 后台限额 / EcoQoS 决策。如果叫别的名字，
+      它只会被当成一个普通后台进程，测不到「AE 这一侧」的逻辑。
+
+      它只放在 plugins/AeDrill 自己的输出目录里，不进安装器、不进便携包，
+      也不会被 AePaths.Scan 当成 AE 安装（扫描只认 Adobe 的常见目录结构）。
+      演练时请完全退出真正的 After Effects，跑完关掉这个窗口即可。
+    -->
+    <AssemblyName>AfterFX</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 直接引用 Core，演练调用的是生产代码里的决策函数，不是另外抄一份 -->
+    <ProjectReference Include="..\..\src\Memctl.Core\Memctl.Core.csproj" />
+  </ItemGroup>
+
+  <!-- 场景文件随编译产物一起拷过去，方便在任意目录直接启动 -->
+  <ItemGroup>
+    <None Include="..\scenarios\*.json" CopyToOutputDirectory="PreserveNewest" Link="scenarios\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

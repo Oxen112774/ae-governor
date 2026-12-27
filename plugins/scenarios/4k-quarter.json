@@ -1,0 +1,27 @@
+{
+  "id": "4k-quarter",
+  "name": "4K 素材 · 16GB · 1/4 预览 · 4 路并发",
+  "note": "用户最常问的那一档：16GB 机器开 4K，预览降到 1/4，但并发路数还留在 4 路。斜率 34 MB/s 落在气泡门槛(30)与渲染斜率门槛(40)之间，阶段应为「预览缓存」。",
+  "totalGB": 16,
+  "availPhysMB": 420,
+  "commitPct": 82,
+  "ae": {
+    "uptimeSeconds": 180,
+    "processCount": 1,
+    "cpuPercent": 28,
+    "privateMB": 8400,
+    "workingSetMB": 6200,
+    "foreground": true,
+    "privateSlopeMBps": 34
+  },
+  "project": { "width": 3840, "height": 2160, "depth": 8, "fps": 30, "layers": 40 },
+  "mfrCurrent": 4,
+  "mfrSuggested": 2,
+  "interferenceWarn": false,
+  "background": [
+    { "name": "chrome", "workingSetMB": 1420, "committedMB": 1680, "idleSeconds": 720, "isForeground": false, "isProtected": false, "isEditor": false },
+    { "name": "JianyingPro", "workingSetMB": 980, "committedMB": 1100, "idleSeconds": 1800, "isForeground": false, "isProtected": false, "isEditor": false },
+    { "name": "explorer", "workingSetMB": 210, "committedMB": 240, "idleSeconds": 900, "isForeground": false, "isProtected": false, "isEditor": false }
+  ],
+  "load": { "targetMB": 2400, "stepMB": 200, "stepSeconds": 2, "holdSeconds": 20, "children": 0, "writeMBPerStep": 0 }
+}

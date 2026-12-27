@@ -71,12 +71,71 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item portable\*.cmd dist\
-          Copy-Item portable\使用说明-给朋友.txt dist\
+          Copy-Item portable\*.md dist\
           Compress-Archive -Path dist\* -DestinationPath memctl-win-x64.zip -Force
           Get-ChildItem dist | Select-Object Name, Length
+
+      # 客户端的自动更新会校验 SHA256，校验不过就拒绝安装。
+      # 所以这里必须算出哈希，并写进 Release 的 asset digest——
+      # 少了这一步，用户点了更新会看到"这个版本没有提供校验值"，白忙一场。
+      - name: 计算校验值
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash memctl-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "SHA256: $hash"
+          "sha256:$hash" | Out-File -FilePath digest.txt -Encoding ascii -NoNewline
+          Get-Content digest.txt
+
+      # 打包安装器（Inno Setup）。
+      # 免安装 zip 和安装器两条路都给：会用的人下 zip 解压即用，
+      # 不会用的人下 setup.exe，有开始菜单和桌面图标，找得到也卸得掉。
+      - name: 打包安装器
+        shell: pwsh
+        run: |
+          # windows-latest 上预装了 Inno Setup，路径在 PATH 里。
+          # 找不到就退到 Chocolatey 装一个——这一步失败不该让整个发布挂掉，
+          # 免安装 zip 已经打好了，用户照样能用。
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            Write-Host "没有找到 ISCC.exe，尝试用 Chocolatey 安装 Inno Setup..."
+            choco install innosetup --yes --no-progress --limit-output
+            $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          }
+          if ($iscc) {
+            # 版本号从 csproj 取，不要在安装脚本里写死——
+            # 写死的话，改版本漏了那里，安装器和程序版本就对不上了。
+            $proj = Get-Content src\Memctl.Tray\Memctl.Tray.csproj -Raw
+            if ($proj -match '<Version>([^<]+)</Version>') {
+              $ver = $Matches[1]
+            } else {
+              $ver = "0.0.0"
+              Write-Warning "从 csproj 里读不到版本号，安装器会用 0.0.0"
+            }
+            Write-Host "安装器版本：$ver"
+            & $iscc.Source "/DAppVersion=$ver" installer\AE-Memctl.iss
+            Write-Host "安装器已生成："
+            Get-ChildItem release | Select-Object Name, Length
+          } else {
+            Write-Warning "没装上 Inno Setup，跳过安装器。免安装 zip 不受影响。"
+          }
 
       - name: 创建 Release 并上传
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME "memctl-win-x64.zip" --title "$env:GITHUB_REF_NAME" --generate-notes
+          $assets = @("memctl-win-x64.zip")
+          if (Test-Path release\AE-Memctl-Setup-*.exe) {
+            $setup = (Get-ChildItem release\AE-Memctl-Setup-*.exe)[0]
+            $assets += $setup.FullName
+          }
+          # 标题带上版本号。tag 本身就是版本号（v1.4.0），
+          # 但 Release 页面上的标题显示的是 --title 那行，得让它好认一点。
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          gh release create $env:GITHUB_REF_NAME $assets --title "AE 内存管家 $ver" --generate-notes
+          # 把哈希写进 asset 的 digest 字段，客户端从这里读。
+          # 用 --input 从文件读 JSON，避免命令行里拼 JSON 时转义出错。
+          $digest = Get-Content digest.txt -Raw
+          @{ assets = @(@{ name = "memctl-win-x64.zip"; digest = $digest.Trim() }) } |
+            ConvertTo-Json -Depth 5 | Out-File -FilePath patch.json -Encoding utf8
+          gh api --method PATCH "repos/${{ github.repository }}/releases/tags/$env:GITHUB_REF_NAME" --input patch.json
+          Write-Host "Release 已创建，校验值已写入。"

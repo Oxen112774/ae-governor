@@ -481,6 +481,11 @@ public static partial class SelfTest
         RunRegression();
         RunSettingsTests();
         RunMiniTests();
+        RunPerfTests();
+        RunBubbleTests();
+        RunShareTests();
+        RunUpdateTests();
+        RunOnboardingTests();
         RunPathTests();
         RunProcessTests();
 

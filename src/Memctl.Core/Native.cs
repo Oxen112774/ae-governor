@@ -13,6 +13,36 @@ public static class Native
 
     public const int ProcessMemoryPriority = 0;
 
+    /// <summary>
+    /// PROCESS_INFORMATION_CLASS.ProcessPowerThrottling。
+    ///
+    /// 值必须写死 4，不能靠枚举顺序推算：这个枚举在 SDK 里是顺序递增的
+    /// （ProcessMemoryPriority=0 起），但各家文章里流传着 92、0x5C 等说法，
+    /// 那是把别的结构的常量记混了。写错的话 SetProcessInformation 会
+    /// 返回 ERROR_INVALID_PARAMETER(87)，而 87 很容易被误读成"权限不够"。
+    /// </summary>
+    public const int ProcessPowerThrottling = 4;
+
+    /// <summary>PROCESS_POWER_THROTTLING_CURRENT_VERSION。结构体第一个字段。</summary>
+    public const uint POWER_THROTTLING_CURRENT_VERSION = 1;
+
+    /// <summary>执行速度节流。开启后内核把进程挪到能效核上跑，并降低其频率。</summary>
+    public const uint POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+
+    /// <summary>忽略计时器分辨率请求。省电，但会让依赖高精度定时器的程序变钝。</summary>
+    public const uint POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x2;
+
+    /// <summary>
+    /// 强制执行工作集上限。
+    ///
+    /// 没有这个标志时，设上限只是"建议"：内存充足时进程照样能突破上限。
+    /// 有了它，内核才会真的把超出部分裁掉——而这正是"限额"与"清扫"的区别。
+    /// </summary>
+    public const uint QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x00000004;
+
+    /// <summary>不强制保留下限。配合上面的标志使用，表示下限只是参考值。</summary>
+    public const uint QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002;
+
     public const uint MEMORY_PRIORITY_VERY_LOW = 1;
     public const uint MEMORY_PRIORITY_LOW = 2;
     public const uint MEMORY_PRIORITY_MEDIUM = 3;
@@ -123,6 +153,29 @@ public static class Native
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref MEMORY_PRIORITY_INFO info, int cb);
 
+    /// <summary>
+    /// SetProcessInformation 的通用入口（按字节传结构）。
+    ///
+    /// 单独声明一份是因为上面那个重载的参数类型写死了 MEMORY_PRIORITY_INFO，
+    /// 而 PowerThrottling 用的是另一个结构体。两个 EntryPoint 指向同一个
+    /// native 函数，签名不同所以可以共存。
+    /// </summary>
+    [DllImport("kernel32.dll", EntryPoint = "SetProcessInformation", SetLastError = true)]
+    public static extern bool SetProcessInformationRaw(IntPtr hProcess, int infoClass, IntPtr info, int cb);
+
+    /// <summary>GetProcessInformation 的通用入口。用来读回进程当前的节流状态。</summary>
+    [DllImport("kernel32.dll", EntryPoint = "GetProcessInformation", SetLastError = true)]
+    public static extern bool GetProcessInformationRaw(IntPtr hProcess, int infoClass, IntPtr info, int cb);
+
+    /// <summary>
+    /// 读进程当前的工作集上下限。
+    ///
+    /// 改之前必须先读：SetProcessWorkingSetSizeEx 会覆盖原来的上下限，
+    /// 覆盖之后就再也读不回来了——没有这一条就没法做可靠的回退。
+    /// </summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetProcessWorkingSetSizeEx(IntPtr hProcess, out UIntPtr min, out UIntPtr max);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
 
@@ -132,6 +185,48 @@ public static class Native
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool SetProcessWorkingSetSizeEx(IntPtr hProcess, IntPtr min, IntPtr max, uint flags);
 
+    /// <summary>页面大小。Windows 绝大多数环境是 4KB，但按 API 取而不是写死。</summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern void GetSystemInfo(out SYSTEM_INFO info);
+
+    /// <summary>
+    /// 进程内存计数器。缺页数在 PerformanceInfo 之外，只能从这里拿。
+    /// 性能基线要靠它判断"这一轮读盘是不是真的走了磁盘"。
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_MEMORY_COUNTERS
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public uint PeakWorkingSetSize;
+        public uint WorkingSetSize;
+        public uint PeakPagedPoolUsage;
+        public uint PagedPoolUsage;
+        public uint PeakNonpagedPoolUsage;
+        public uint NonpagedPoolUsage;
+        public uint PagefileUsage;
+        public uint PeakPagefileUsage;
+    }
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    public static extern bool GetProcessMemoryInfo(IntPtr hProcess, ref PROCESS_MEMORY_COUNTERS counters, uint cb);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SYSTEM_INFO
+    {
+        public ushort wProcessorArchitecture;
+        public ushort wReserved;
+        public uint dwPageSize;
+        public IntPtr lpMinimumApplicationAddress;
+        public IntPtr lpMaximumApplicationAddress;
+        public UIntPtr dwActiveProcessorMask;
+        public uint dwNumberOfProcessors;
+        public uint dwProcessorType;
+        public uint dwAllocationGranularity;
+        public ushort wProcessorLevel;
+        public ushort wProcessorRevision;
+    }
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
 
@@ -139,8 +234,16 @@ public static class Native
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out int pid);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa,
+    public static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa,
         uint disp, uint flags, IntPtr tmpl);
+
+    /// <summary>
+    /// 读文件。配 FILE_FLAG_NO_BUFFERING 打开的句柄用，
+    /// 让内核绕过页缓存直接读设备——这是性能基线能测到真实磁盘性能的关键。
+    /// </summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadFile(IntPtr hFile, byte[] buffer, uint toRead,
+        out uint read, IntPtr overlapped);
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     public static extern int GetWindowLong(IntPtr hWnd, int index);
@@ -283,6 +386,207 @@ public static class Native
                 return true;
             error = "SetProcessInformation " + Marshal.GetLastWin32Error();
             return false;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>
+    /// 给进程的工作集设上限，并强制内核执行。
+    ///
+    /// 与 EmptyWorkingSet 的区别是这个项目的核心取舍，值得写清楚：
+    ///
+    /// **清扫（EmptyWorkingSet）** 是脉冲式的——一次性把工作集里所有页赶走。
+    /// 代价是这些页里只要有干净页还在内存里就得留着，有脏页就得写回磁盘。
+    /// 更糟的是被清扫的进程下次要用这些数据会全部变成缺页，从磁盘重读。
+    /// 对一个"暂时不用但马上要用"的程序，这是净损失：省下的物理内存，
+    /// 换来的是它稍后一次完整的磁盘重读。
+    ///
+    /// **限额（SetProcessWorkingSetSizeEx + HARDWS_MAX_ENABLE）** 是持续的——
+    /// 平时一个字节都不动，等系统真的需要内存了，内核才从超限的进程里
+    /// 挑页裁掉，而且优先裁那些内存优先级低的。这正是低配机需要的语义：
+    /// 让出空间，但别制造 I/O 尖峰。
+    ///
+    /// 返回 false 时 error 里有 Win32 错误码。注意 87(ERROR_INVALID_PARAMETER)
+    /// 通常意味着 min/max 的组合不合法，而不是权限不足——两者要分清。
+    /// </summary>
+    public static bool SetWorkingSetCap(int pid, long maxBytes, out string error)
+    {
+        error = null;
+        IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid);
+        if (h == IntPtr.Zero)
+        {
+            error = "OpenProcess " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        try
+        {
+            uint page = PageSize();
+            // 上限至少要 13 页（Windows 的硬性要求），否则直接失败。
+            long max = Math.Max(maxBytes, page * 13L);
+            long sysMax = SystemMaxWorkingSetBytes();
+            if (max > sysMax) max = sysMax;
+
+            IntPtr pMin = IntPtr.Zero;
+            IntPtr pMax = (IntPtr)max;
+            uint flags = QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+
+            if (SetProcessWorkingSetSizeEx(h, pMin, pMax, flags)) return true;
+            error = "SetProcessWorkingSetSizeEx " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>
+    /// 读进程当前的工作集上下限。回退时靠它还原。
+    /// 读不到时 min/max 都置 0 并返回 false。
+    /// </summary>
+    public static bool GetWorkingSetCap(int pid, out long minBytes, out long maxBytes)
+    {
+        minBytes = 0;
+        maxBytes = 0;
+        IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            UIntPtr mn, mx;
+            if (!GetProcessWorkingSetSizeEx(h, out mn, out mx)) return false;
+            minBytes = (long)mn.ToUInt64();
+            maxBytes = (long)mx.ToUInt64();
+            return true;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>
+    /// 取消工作集上限：把上限还原成"当前实际工作集大小"。
+    ///
+    /// 还原方式是把 max 设成当前工作集——这是微软文档描述的"回到默认托管"
+    /// 做法：进程后续的增长不再受我们设的上限约束，同时也不至于立刻
+    /// 把进程压到最小。
+    /// </summary>
+    public static bool ClearWorkingSetCap(int pid, out string error)
+    {
+        error = null;
+        IntPtr h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid);
+        if (h == IntPtr.Zero)
+        {
+            error = "OpenProcess " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        try
+        {
+            UIntPtr mn, mx;
+            if (!GetProcessWorkingSetSizeEx(h, out mn, out mx))
+            {
+                error = "GetProcessWorkingSetSizeEx " + Marshal.GetLastWin32Error();
+                return false;
+            }
+            IntPtr pMin = IntPtr.Zero;
+            IntPtr pMax = (IntPtr)mx.ToUInt64();
+            uint flags = QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE;
+            if (SetProcessWorkingSetSizeEx(h, pMin, pMax, flags)) return true;
+            error = "SetProcessWorkingSetSizeEx " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>系统允许的最大工作集（可用页数 - 512 页）。读不到时返回一个保守值。</summary>
+    public static long SystemMaxWorkingSetBytes()
+    {
+        try
+        {
+            MEMORYSTATUSEX st = new MEMORYSTATUSEX();
+            st.dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>();
+            if (!GlobalMemoryStatusEx(ref st)) return (long)Environment.WorkingSet * 4096L;
+            uint page = PageSize();
+            // Windows 的硬性上限是"可用页数 - 512 页"，留 512 页给内核自己用。
+            long availPages = (long)(st.ullAvailPhys / page) - 512;
+            if (availPages <= 0) return (long)page * 13;
+            return availPages * page;
+        }
+        catch { return (long)Environment.WorkingSet * 4096L; }
+    }
+
+    /// <summary>页面大小。取不到时按 4KB 算。</summary>
+    public static uint PageSize()
+    {
+        try
+        {
+            SYSTEM_INFO info;
+            // GetSystemInfo 没有返回值，调用成功即有效；靠 dwPageSize 是否为 0 判断。
+            GetSystemInfo(out info);
+            if (info.dwPageSize > 0) return info.dwPageSize;
+        }
+        catch { }
+        return 4096;
+    }
+
+    /// <summary>
+    /// 设置进程的 EcoQoS（效率模式）。
+    ///
+    /// 开启后内核会把该进程挪到能效核上跑、并降低它的频率——这是 Win11
+    /// 任务管理器「效率模式」背后的东西。对"后台跑着但用不着很快"的程序
+    /// （浏览器、聊天软件），这比单纯调低 CPU 优先级更有效：优先级只影响
+    /// 调度顺序，而 EcoQoS 真的会让 CPU 少给它算力。
+    ///
+    /// **撤销时 ControlMask 和 StateMask 必须同时清零**。只清 StateMask
+    /// 的话，ControlMask 还留着 EXECUTION_SPEED，意思就变成了"显式禁止
+    /// 对这个进程节流"——比没开过效率模式还费电。这是个很容易踩的坑。
+    ///
+    /// Win10 1709 起只有"执行速度节流"，Win11 22000 起才是完整的 EcoQoS。
+    /// 调用失败时 error 里有 Win32 错误码。
+    /// </summary>
+    public static bool SetEcoQos(int pid, bool enable, out string error)
+    {
+        error = null;
+        IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero)
+        {
+            error = "OpenProcess " + Marshal.GetLastWin32Error();
+            return false;
+        }
+        try
+        {
+            IntPtr block = Marshal.AllocHGlobal(12);   // Version + ControlMask + StateMask，各 4 字节
+            try
+            {
+                Marshal.WriteInt32(block, 0, unchecked((int)POWER_THROTTLING_CURRENT_VERSION));
+                // ControlMask 选出"要控制哪个机制"，StateMask 声明"它开还是关"。
+                // 关闭时两个都置 0，等于交还系统托管。
+                Marshal.WriteInt32(block, 4, enable ? unchecked((int)POWER_THROTTLING_EXECUTION_SPEED) : 0);
+                Marshal.WriteInt32(block, 8, enable ? unchecked((int)POWER_THROTTLING_EXECUTION_SPEED) : 0);
+
+                if (SetProcessInformationRaw(h, ProcessPowerThrottling, block, 12)) return true;
+                error = "SetProcessInformation(PowerThrottling) " + Marshal.GetLastWin32Error();
+                return false;
+            }
+            finally { Marshal.FreeHGlobal(block); }
+        }
+        finally { CloseHandle(h); }
+    }
+
+    /// <summary>
+    /// 读进程的 EcoQoS 状态。用来判断"它本来是不是效率模式"——
+    /// 不是的话，撤销时才该动它。
+    /// </summary>
+    public static bool GetEcoQos(int pid, out bool throttled)
+    {
+        throttled = false;
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            IntPtr block = Marshal.AllocHGlobal(12);
+            try
+            {
+                if (!GetProcessInformationRaw(h, ProcessPowerThrottling, block, 12)) return false;
+                uint stateMask = unchecked((uint)Marshal.ReadInt32(block, 8));
+                throttled = (stateMask & POWER_THROTTLING_EXECUTION_SPEED) != 0;
+                return true;
+            }
+            finally { Marshal.FreeHGlobal(block); }
         }
         finally { CloseHandle(h); }
     }

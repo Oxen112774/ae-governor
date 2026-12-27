@@ -156,6 +156,39 @@ public static class Settings
             },
             new SettingDef
             {
+                Key = "perf.wscap",
+                Label = "后台进程工作集上限",
+                Hint = "给闲置的后台程序设的物理内存上限。0 表示不设。" +
+                       "与定时回收不同，这个是持续约束：平时不动，" +
+                       "系统真缺内存时才裁超限的部分，不会制造磁盘读写尖峰。",
+                Min = 0, Max = 8192, Decimals = 0, Unit = "MB",
+                Get = c => c.BackgroundWorkingSetCapMB,
+                Set = (c, v) => c.BackgroundWorkingSetCapMB = (int)v
+            },
+            new SettingDef
+            {
+                Key = "perf.ecoqos",
+                Label = "后台程序效率模式",
+                Hint = "1 开启，0 关闭。开启后内核把闲置的后台程序挪到能效核上跑，" +
+                       "CPU 少给它们算力。剪片子时挂着的一堆软件会安静不少。" +
+                       "但如果你觉得某个程序反应变慢，就把它关掉。",
+                Min = 0, Max = 1, Decimals = 0, Unit = "",
+                Get = c => c.UseEcoQos ? 1 : 0,
+                Set = (c, v) => c.UseEcoQos = v >= 0.5
+            },
+            new SettingDef
+            {
+                Key = "perf.bubbles",
+                Label = "带按钮的动作气泡",
+                Hint = "1 开启，0 关闭。开启后遇到能立刻处理的问题（内存吃紧、" +
+                       "后台录制在抢 CPU），会弹一个带按钮的提醒，点一下就改。" +
+                       "关掉之后就只剩系统的纯文字通知。",
+                Min = 0, Max = 1, Decimals = 0, Unit = "",
+                Get = c => c.UseActionBubbles ? 1 : 0,
+                Set = (c, v) => c.UseActionBubbles = v >= 0.5
+            },
+            new SettingDef
+            {
                 Key = "commit.headroom",
                 Label = "提交内存警戒余量",
                 Hint = "开渲前剩余提交内存低于这个值就阻断。",

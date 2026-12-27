@@ -4,4 +4,7 @@
     <Project Path="src/Memctl.Core/Memctl.Core.csproj" />
     <Project Path="src/Memctl.Tray/Memctl.Tray.csproj" />
   </Folder>
+  <Folder Name="/plugins/">
+    <Project Path="plugins/AeDrill/AeDrill.csproj" />
+  </Folder>
 </Solution>

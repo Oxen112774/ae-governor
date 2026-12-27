@@ -127,6 +127,43 @@ public sealed class SavedState
     public PagefileBackup PagefileBackup { get; set; }
     /// <summary>undo 已开始但还没确认成功。期间系统可能只恢复了一半。</summary>
     public bool PagefileRestorePending { get; set; }
+
+    // ── 性能调优（memctl tune）的回退记录 ──
+    // 每一项都要记两样：原值是什么、原本存不存在。
+    // 少了"存不存在"这一位，就分不清"原本是 1"和"原本没这个键"，
+    // 还原时就会留下一个本不该存在的键。
+
+    /// <summary>后台录制开关是否被本工具改过。</summary>
+    public bool GameDvrApplied { get; set; }
+    /// <summary>AppCaptureEnabled 的原值。</summary>
+    public string GameDvrAppCaptureOriginal { get; set; }
+    /// <summary>AppCaptureEnabled 原本是否存在。</summary>
+    public bool GameDvrAppCaptureExisted { get; set; }
+    /// <summary>GameDVR_Enabled 的原值。</summary>
+    public string GameDvrEnabledOriginal { get; set; }
+    /// <summary>GameDVR_Enabled 原本是否存在。</summary>
+    public bool GameDvrEnabledExisted { get; set; }
+
+    /// <summary>SysMain 是否被本工具改过。</summary>
+    public bool SysMainApplied { get; set; }
+    /// <summary>SysMain 原本的启动类型（2=自动 3=手动 4=禁用）。</summary>
+    public string SysMainStartTypeOriginal { get; set; }
+
+    /// <summary>电源计划是否被本工具改过。</summary>
+    public bool PowerApplied { get; set; }
+    /// <summary>原本的电源计划 GUID。</summary>
+    public string PowerSchemeOriginal { get; set; }
+    /// <summary>原本的电源计划名字，只用于显示。</summary>
+    public string PowerSchemeOriginalName { get; set; }
+
+    /// <summary>
+    /// 用户是否已经看过首次运行引导。
+    ///
+    /// 记在这里而不是托盘的内存里：托盘重启（开机自启、更新重启）之后
+    /// 不该再弹一次。用户点「跳过」就是明确表示"我不想看"，
+    /// 反复弹是骚扰。
+    /// </summary>
+    public bool OnboardingDone { get; set; }
 }
 
 /// <summary>
@@ -231,6 +268,38 @@ public sealed class Config
 
     /// <summary>阶段判定阈值。</summary>
     public PhaseThresholds Phase { get; set; } = new PhaseThresholds();
+
+    /// <summary>
+    /// 后台进程的工作集上限（MB）。0 表示不启用限额。
+    ///
+    /// 这是"限额"而不是"清扫"：平时不碰，系统真缺内存了内核才裁超限的部分。
+    /// 相比周期性 EmptyWorkingSet，它不会制造 I/O 尖峰——低配机上这点很关键。
+    /// </summary>
+    public int BackgroundWorkingSetCapMB { get; set; } = 0;
+
+    /// <summary>
+    /// 是否启用动作气泡（带按钮的那种提醒）。
+    ///
+    /// 关掉之后托盘只保留系统的纯文字气泡，不再弹带按钮的窗口。
+    /// 用户拒绝过的建议也会记在这里，重置这个列表就能恢复。
+    /// </summary>
+    public bool UseActionBubbles { get; set; } = true;
+
+    /// <summary>
+    /// 用户明确拒绝过的建议标识。
+    ///
+    /// 记在配置里而不是内存里：托盘重启之后不该又弹一遍用户已经拒绝的东西。
+    /// </summary>
+    public List<string> RejectedBubbles { get; set; } = new();
+
+    /// <summary>
+    /// 是否给后台程序开效率模式（EcoQoS）。
+    ///
+    /// 开了以后内核把那些程序挪到能效核上跑，CPU 少给它们算力。
+    /// 对"挂着但用不着快"的程序（浏览器、聊天软件）很有用，
+    /// 但用户要是嫌"程序反应变慢了"，这个开关必须能关。
+    /// </summary>
+    public bool UseEcoQos { get; set; } = false;
 
     /// <summary>工作集低于该值不碰，收了也没意义。</summary>
     public int MinTrimMB { get; set; } = 180;
