@@ -67,8 +67,13 @@ public sealed class PhaseMachine
         if (ae.CpuPercent >= _t.RenderCpuPercent) return Phase.Rendering;
         if (ae.PrivateSlopeMBps >= _t.RenderSlopeMBps) return Phase.Rendering;
 
+        // 预览缓存要求"在前台"：AE 在后台时吃掉的那点 CPU 更可能是脚本、
+        // 后台渲染或同步 IO，不是在攒帧缓存。把它算成 Caching 会让策略表
+        // 按"AE 正在攒缓存"来处理，而实际上它并没有可被回收的缓存。
+        //
+        // 以前这里连着写了两句，第二句把第一句完全覆盖，Foreground 条件等于没写。
+        // 判定条件与 PhaseThresholds.CacheCpuPercent 的注释保持一致。
         if (ae.Foreground && ae.CpuPercent >= _t.CacheCpuPercent) return Phase.Caching;
-        if (ae.CpuPercent >= _t.CacheCpuPercent) return Phase.Caching;
 
         return Phase.Steady;
     }

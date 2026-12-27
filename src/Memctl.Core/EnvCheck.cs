@@ -29,10 +29,102 @@ public static class EnvCheck
     private static string[] _paging = Array.Empty<string>();
     private static bool _tempPageFile;
 
+    /// <summary>
+    /// 一次环境预检的结果快照。Guard.Run 与 Preflight.Check 都会调 EnvCheck，
+    /// 一次体检周期里就等于把 reg.exe、插件目录扫描、字体探测全做两遍。
+    /// </summary>
+    private sealed class EnvSnapshot
+    {
+        public List<GuardItem> Items;
+        public string SupportFiles;
+        public double CacheFreeGB = -1;
+        /// <summary>这份结果对应的输入指纹。配置或 AE 版本变了就该重算。</summary>
+        public string Key;
+        public DateTime At;
+    }
+
+    private static readonly object EnvGate = new();
+    private static EnvSnapshot _envCache;
+
+    /// <summary>
+    /// 结果缓存的有效期（秒）。取值要盖住面板一个刷新周期里的两处调用
+    /// （Guard 30 秒一次），又不能长到让"刚改完设置"迟迟不生效。
+    /// </summary>
+    public const int CacheSeconds = 20;
+
+    /// <summary>
+    /// 输入指纹：配置改了、AE 版本变了、偏好文件换了，结果就得重算。
+    /// 少了哪一项都会让用户看到过期的体检结论。
+    /// </summary>
+    public static string CacheKey(Config cfg, AEPrefs prefs)
+    {
+        return string.Join("|",
+            cfg?.Root ?? "",
+            cfg?.PrefsDir ?? "",
+            string.Join(",", cfg?.AeRoots ?? Array.Empty<string>()),
+            prefs?.FilePath ?? "",
+            prefs?.AeVersion ?? "");
+    }
+
+    /// <summary>
+    /// 取环境预检结果。缓存命中就直接返回上次的，不重复跑 reg.exe 与插件目录扫描。
+    /// 缓存不命中时实跑一次并写回缓存。
+    ///
+    /// rep 可以为 null（预检路径就传 null）：这种情况下缓存仍然生效，
+    /// 只是不再回填 CacheFreeGB / SupportFiles。
+    /// </summary>
     public static List<GuardItem> Run(Config cfg, Snapshot s, GpuSample gpu, AEPrefs prefs, GuardReport rep)
     {
+        if (s == null) return new List<GuardItem>();
+
+        string key = CacheKey(cfg, prefs);
+        EnvSnapshot hit = null;
+
+        lock (EnvGate)
+        {
+            if (_envCache != null && _envCache.Key == key &&
+                (DateTime.UtcNow - _envCache.At).TotalSeconds < CacheSeconds)
+                hit = _envCache;
+        }
+
+        if (hit == null)
+        {
+            hit = Compute(cfg, s, gpu, prefs);
+            lock (EnvGate) { _envCache = hit; }
+        }
+
+        if (rep != null)
+        {
+            rep.CacheFreeGB = hit.CacheFreeGB;
+            rep.SupportFiles = hit.SupportFiles;
+        }
+        return new List<GuardItem>(hit.Items);
+    }
+
+    /// <summary>丢掉缓存。改了 AE 安装根或偏好目录之后调用，免得看到旧结论。</summary>
+    public static void InvalidateCache()
+    {
+        lock (EnvGate) { _envCache = null; }
+    }
+
+    /// <summary>
+    /// 偏好目录里最高版本的目录名。偏好主文件找不到时用它兜底，
+    /// 推导方式与 Guard.FindVersionDir 一致，两边不会各说各话。
+    /// </summary>
+    private static string FirstVersionDirName(Config cfg)
+    {
+        try
+        {
+            List<string> dirs = AEPrefs.VersionDirs(cfg);
+            return dirs.Count > 0 ? Path.GetFileName(dirs[0]) : null;
+        }
+        catch { return null; }
+    }
+
+    private static EnvSnapshot Compute(Config cfg, Snapshot s, GpuSample gpu, AEPrefs prefs)
+    {
+        EnvSnapshot snap = new EnvSnapshot { At = DateTime.UtcNow, Key = CacheKey(cfg, prefs) };
         List<GuardItem> items = new List<GuardItem>();
-        if (s == null) return items;
 
         // 1) 页文件
         try { items.Add(CheckPagefile(s)); }
@@ -54,7 +146,7 @@ public static class EnvCheck
                 {
                     string root = Path.GetPathRoot(cacheDir);
                     if (!string.IsNullOrEmpty(root)) free = new DriveInfo(root).AvailableFreeSpace / GB;
-                    if (rep != null) rep.CacheFreeGB = free ?? -1;
+                    snap.CacheFreeGB = free ?? -1;
                 }
                 catch { }
 
@@ -65,13 +157,16 @@ public static class EnvCheck
         catch (Exception ex) { items.Add(Item(GuardLevel.Info, "磁盘缓存空间", "无法判定：" + ex.Message, null)); }
 
         // AE 版本（偏好目录 / AfterFX.exe 文件版本）
-        string prefsVersion = prefs?.AeVersion ?? rep?.AeVersion;
+        // 版本必须由本类自己推导，不能从调用方传进来：
+        // Guard 与 Preflight 两条路径拿到的 rep 内容不同，
+        // 从外部取会让同一台机器在两处显示不同的版本号。
+        string prefsVersion = prefs?.AeVersion ?? FirstVersionDirName(cfg);
         string exeVersion = null;
         string supportFiles = null;
         try
         {
             supportFiles = AePaths.KnownSupportFiles(cfg);
-            if (rep != null) rep.SupportFiles = supportFiles;
+            snap.SupportFiles = supportFiles;
             if (!string.IsNullOrEmpty(supportFiles))
             {
                 string exe = Path.Combine(supportFiles, "AfterFX.exe");
@@ -120,7 +215,8 @@ public static class EnvCheck
         try { items.Add(CheckGpuEnv(gpu)); }
         catch (Exception ex) { items.Add(Item(GuardLevel.Info, "显卡环境", "无法判定：" + ex.Message, null)); }
 
-        return items;
+        snap.Items = items;
+        return snap;
     }
 
     // ── 纯函数 ────────────────────────────────────────────────────

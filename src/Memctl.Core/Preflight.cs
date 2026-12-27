@@ -17,6 +17,15 @@ public static class Preflight
     }
 
     public static List<ActionRecord> Check(Config cfg, Sample sample, AeSignals ae, AEPrefs prefs)
+        => Check(cfg, sample, ae, prefs, null);
+
+    /// <summary>
+    /// 渲染前预检。guardReport 传进来时复用其中的环境预检结果，
+    /// 不再重跑一遍 EnvCheck——那玩意要起 reg.exe、扫插件目录，
+    /// 面板里每 30 秒已经跑过一次 Guard.Run 了。
+    /// </summary>
+    public static List<ActionRecord> Check(Config cfg, Sample sample, AeSignals ae, AEPrefs prefs,
+        GuardReport guardReport)
     {
         List<ActionRecord> list = new List<ActionRecord>();
         Snapshot s = sample?.System ?? new Snapshot();
@@ -81,7 +90,19 @@ public static class Preflight
 
         // 6. 环境预检（页文件过小 / 缓存盘 / 版本 / 插件冲突 / 显卡环境）
         //    插件数量检查已挪进 EnvCheck，这里不再重复出一份
-        foreach (GuardItem item in EnvCheck.Run(cfg, s, sample?.Gpu, prefs, new GuardReport()))
+        //    guardReport 里有现成的环境预检项就直接用，避免同一轮跑两遍。
+        List<GuardItem> envItems = null;
+        if (guardReport != null && guardReport.Items != null)
+        {
+            envItems = guardReport.Items.FindAll(x =>
+                x != null && (x.Title == "页文件" || x.Title == "磁盘缓存空间" ||
+                              x.Title == "AE 版本" || x.Title == "AE 版本 · 字体阻断" ||
+                              x.Title == "插件冲突" || x.Title == "显卡环境"));
+        }
+        if (envItems == null)
+            envItems = EnvCheck.Run(cfg, s, sample?.Gpu, prefs, new GuardReport());
+
+        foreach (GuardItem item in envItems)
         {
             if (item.Level == GuardLevel.Warn)
                 Add(item.Title + "：" + item.Actual + (string.IsNullOrEmpty(item.Advice) ? "" : "。" + item.Advice));

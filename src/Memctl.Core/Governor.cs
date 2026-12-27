@@ -111,6 +111,23 @@ public sealed class Governor
         return _prefs;
     }
 
+    /// <summary>
+    /// 配置被改了（高级设置界面保存后）时调用。
+    ///
+    /// 阈值本身不用做什么：PhaseMachine 持有的是 cfg.Phase 的引用，
+    /// 改属性立刻生效。
+    ///
+    /// 要重置的是保护模式的边沿触发状态：ProtectTracker 记着"上次是什么档位"，
+    /// 用户刚把警告线从 82 调到 70，当前占用 75% 本该立刻提示，
+    /// 但追踪器还记着"没越线"，要等下次越过 82 才会再说——那是旧阈值了。
+    /// </summary>
+    public void NotifyConfigChanged()
+    {
+        _tracker?.Reset();
+        // 偏好缓存也可能因为配置改动而失效（比如改了安装根）
+        InvalidatePrefs();
+    }
+
     public void InvalidatePrefs()
     {
         _prefs = null;

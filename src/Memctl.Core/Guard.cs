@@ -387,7 +387,16 @@ public static class Guard
         }
     }
 
-    public static GuardReport Run(Config cfg)
+    public static GuardReport Run(Config cfg) => Run(cfg, null, null);
+
+    /// <summary>
+    /// 跑一次体检。sample / gpu 由调用方提供时直接复用，不再重新采一遍。
+    ///
+    /// 为什么要留这个口子：托盘面板每秒都在采样，体检却每 30 秒单独再采一次
+    /// 系统内存与显存——同一轮里做两遍同样的事，PDH 采集与 DXGI 枚举都不是免费的。
+    /// 复用调用方已有的读数，两边看到的也是同一时刻的数据。
+    /// </summary>
+    public static GuardReport Run(Config cfg, Snapshot sample, GpuSample gpu)
     {
         GuardReport rep = new GuardReport();
 
@@ -407,7 +416,7 @@ public static class Guard
         Safe(rep, "自动保存", () => CheckAutoSave(rep, prefs));
         Safe(rep, "GPU 硬件加速", () => CheckGpu(rep, prefs));
         Safe(rep, "环境预检", () => rep.Items.AddRange(
-            EnvCheck.Run(cfg, Snapshot.Sample(), GpuProbe.Shared.Sample(null), prefs, rep)));
+            EnvCheck.Run(cfg, sample ?? Snapshot.Sample(), gpu ?? GpuProbe.Shared.Sample(null), prefs, rep)));
 
         return rep;
     }

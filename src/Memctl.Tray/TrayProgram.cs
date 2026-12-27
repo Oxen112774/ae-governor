@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using memctl.Core;
@@ -74,6 +75,7 @@ internal sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _intentSmooth;
     private readonly ToolStripMenuItem _intentRender;
     private readonly ToolStripMenuItem _autoStart;
+    private readonly ToolStripMenuItem _miniToggle;
     private readonly ToolStripMenuItem _pause;
     private readonly System.Windows.Forms.Timer _ui;
     private readonly Dictionary<Phase, Icon> _icons = new();
@@ -90,10 +92,14 @@ internal sealed class TrayContext : ApplicationContext
     private readonly GuardAlertTracker _envAlerts = new();
     private DateTime _lastEnvCheckUtc = DateTime.UtcNow;
     private int _envCheckBusy;
-    private StatusForm _statusForm;
-
     /// <summary>桌面面板。全进程只允许有一个，关掉窗口只是隐藏，不销毁。</summary>
     private PanelForm _panel;
+
+    /// <summary>
+    /// 迷你悬浮窗。同一时刻最多一个，收到托盘菜单里开关。
+    /// 它和完整面板共用同一份 Outcome 数据，不额外采样。
+    /// </summary>
+    private MiniPanel _mini;
 
     /// <summary>托盘退出时唤醒事件等待线程。默认状态就是"已经退出"，免得线程空等。</summary>
     private readonly EventWaitHandle _showEvent;
@@ -125,9 +131,16 @@ internal sealed class TrayContext : ApplicationContext
         _menu.Items.Add(_sub);
         _menu.Items.Add(new ToolStripSeparator());
 
-        _menu.Items.Add(Item("查看状态", () => OpenStatus()));
+        _menu.Items.Add(Item("查看状态", () => OpenPanel()));
         _menu.Items.Add(Item("立即回收一轮", TrimNow));
         _menu.Items.Add(Item("渲染前预检", RunPreflight));
+
+        _miniToggle = new ToolStripMenuItem("迷你悬浮窗", null, (_, _) => ToggleMini())
+        {
+            CheckOnClick = false,
+            Checked = false
+        };
+        _menu.Items.Add(_miniToggle);
 
         _pause = new ToolStripMenuItem("暂停干预", null, (_, _) => TogglePause()) { CheckOnClick = false };
         _menu.Items.Add(_pause);
@@ -139,10 +152,23 @@ internal sealed class TrayContext : ApplicationContext
         intent.DropDownItems.Add(_intentRender);
         _menu.Items.Add(intent);
 
+        // 命令行有、托盘原先够不着的能力，在这里接上。
+        // 原则：托盘菜单是 CLI 的一个视图，不是另一套实现——
+        // 每项都直接调用 Core 里同一份逻辑，两边不会给出不同答案。
+        ToolStripMenuItem tools = new ToolStripMenuItem("工具");
+        tools.DropDownItems.Add(Item("内存预算试算", ShowBudget));
+        tools.DropDownItems.Add(Item("探测 AE 安装路径", ShowDetect));
+        tools.DropDownItems.Add(Item("预渲染清单", ShowPlan));
+        tools.DropDownItems.Add(Item("导出诊断报告", ExportDiag));
+        _menu.Items.Add(tools);
+
         _menu.Items.Add(new ToolStripSeparator());
         _autoStart = new ToolStripMenuItem("开机自启", null, (_, _) => ToggleAutostart())
         {
-            Checked = _cfg.Saved.AutostartApplied
+            // 初值查任务计划的真实状态，不看配置里的标志位——
+            // 任务可能被别人删了，标志位还写着 true。
+            Checked = false,
+            CheckOnClick = false
         };
         _menu.Items.Add(_autoStart);
         _menu.Items.Add(Item("打开日志", OpenLog));
@@ -162,7 +188,7 @@ internal sealed class TrayContext : ApplicationContext
                 Text = "memctl · 启动中",
                 ContextMenuStrip = _menu
             };
-            icon.DoubleClick += (_, _) => OpenStatus();
+            icon.DoubleClick += (_, _) => OpenPanel();
             // 左键单击直接开面板：托盘图标最容易触发的动作就是"点一下"，
             // 让它等于打开面板而不是弹菜单，才像个桌面小软件。
             icon.MouseClick += (_, e) =>
@@ -188,6 +214,19 @@ internal sealed class TrayContext : ApplicationContext
         _ui.Start();
 
         SyncIntentMenu();
+
+        // 自启勾选状态查任务计划的真实结果，不看配置里的标志位
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            bool registered = Autostart.IsRegistered(Autostart.Mode.Tray);
+            PostUi(() =>
+            {
+                if (_autoStart == null) return;
+                _autoStart.Checked = registered;
+                try { _cfg.UpdateSavedState(saved => saved.TrayAutostartApplied = registered); }
+                catch { }
+            });
+        });
 
         // 命名事件：别的进程（第二次启动 memctl-tray、或快捷方式带 --panel）
         // 靠它把"打开面板"这个请求递进来。窗口句柄会在面板隐藏/重建后失效，
@@ -427,6 +466,14 @@ internal sealed class TrayContext : ApplicationContext
         }
         if (o == null) return;
 
+        // 迷你悬浮窗复用同一份 Outcome：托盘的 UI 定时器是 1 秒一次，
+        // 正好够它刷新，不需要额外的采样定时器。
+        if (_mini != null && !_mini.IsDisposed)
+        {
+            try { _mini.Update(); }
+            catch (Exception ex) { Log.Write(_cfg.LogPath, "tray 迷你窗刷新异常：" + ex.Message); }
+        }
+
         var (text, _) = PhaseText(o.Phase);
         _icon.Icon = _icons[o.Phase];
 
@@ -516,16 +563,56 @@ internal sealed class TrayContext : ApplicationContext
         _ => ("未知", ConsoleColor.Gray)
     };
 
-    private void OpenStatus()
+    /// <summary>
+    /// 开关迷你悬浮窗。
+    ///
+    /// 开着的时候它常驻屏幕右上角，只显示三样最要命的东西：
+    /// 阶段、提交内存百分比、AE 内存。双击展开完整面板。
+    ///
+    /// 它和完整面板共用托盘后台线程产出的同一份 Outcome，不额外采样——
+    /// 两份采样意味着两倍的进程枚举，而且两边数字可能对不上。
+    /// </summary>
+    private void ToggleMini()
     {
-        if (_statusForm != null && !_statusForm.IsDisposed)
+        if (_mini != null && !_mini.IsDisposed)
         {
-            _statusForm.Activate();
+            HideMini();
             return;
         }
-        _statusForm = new StatusForm(_cfg, Latest, () => _statusForm = null);
-        _statusForm.Show();
-        _statusForm.Activate();
+
+        try
+        {
+            double critical = _cfg.ProtectCfg?.CommitCriticalPct ?? 90;
+            MiniPanel mini = new MiniPanel(Latest, OpenPanel, HideMini, critical);
+            mini.PlaceAtDefault();
+            mini.Show();
+            _mini = mini;
+            mini.Disposed += (_, _) => _mini = null;
+            _miniToggle.Checked = true;
+            Log.Write(_cfg.LogPath, "tray 迷你悬浮窗已打开");
+        }
+        catch (Exception ex)
+        {
+            Log.Write(_cfg.LogPath, "tray 迷你悬浮窗打开失败：" + ex.Message);
+            MessageBox.Show("迷你悬浮窗没能打开：\r\n" + ex.Message,
+                "memctl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    /// <summary>收掉迷你悬浮窗。托盘继续跑。</summary>
+    private void HideMini()
+    {
+        try
+        {
+            if (_mini != null && !_mini.IsDisposed)
+            {
+                _mini.Close();
+                _mini.Dispose();
+            }
+        }
+        catch { }
+        _mini = null;
+        if (_miniToggle != null) _miniToggle.Checked = false;
     }
 
     /// <summary>
@@ -546,7 +633,7 @@ internal sealed class TrayContext : ApplicationContext
                 return;
             }
 
-            _panel = new PanelForm(_cfg, Latest);
+            _panel = new PanelForm(_cfg, Latest, () => _gov.NotifyConfigChanged());
             _panel.Disposed += (_, _) => _panel = null;
             _panel.Show();
             _panel.Activate();
@@ -675,35 +762,46 @@ internal sealed class TrayContext : ApplicationContext
     /// <summary>
     /// 开关自启。只有任务计划真的返回成功才改本地状态，
     /// 否则会出现"菜单显示已开启但实际没注册上"的假象。
+    ///
+    /// 走 Autostart 统一入口：托盘的任务名与命令行那条分开，
+    /// 两边不再互相覆盖，标志位也各记各的。
     /// </summary>
     private void ToggleAutostart()
     {
         string exe = Application.ExecutablePath;
-        bool already = _cfg.Saved.AutostartApplied;
-        string args = already
-            ? "/Delete /TN memctl /F"
-            : $"/Create /TN memctl /TR \"{exe}\" /SC ONLOGON /RL LIMITED /F";
         _autoStart.Enabled = false;
 
         ThreadPool.QueueUserWorkItem(_ =>
         {
             string error = null;
+            bool registered = Autostart.IsRegistered(Autostart.Mode.Tray);
+
             try
             {
-                var r = ProcessRunner.Run("schtasks.exe", args, 10000);
-                if (r.ExitCode != 0) error = r.Output.Trim();
+                if (registered)
+                {
+                    if (!Autostart.Remove(Autostart.Mode.Tray, out error))
+                        error = error ?? "注销任务失败";
+                }
+                else
+                {
+                    if (!Autostart.Apply(Autostart.Mode.Tray, exe, out error))
+                        error = error ?? "注册任务失败";
+                }
             }
             catch (Exception ex) { error = ex.Message; }
+
+            bool nowRegistered = error == null && Autostart.IsRegistered(Autostart.Mode.Tray);
 
             PostUi(() =>
             {
                 _autoStart.Enabled = true;
                 if (error == null)
                 {
-                    try { _cfg.UpdateSavedState(saved => saved.AutostartApplied = !already); }
+                    try { _cfg.UpdateSavedState(saved => saved.TrayAutostartApplied = nowRegistered); }
                     catch (Exception ex) { error = "任务已修改，但本地状态没保存成功：" + ex.Message; }
                 }
-                _autoStart.Checked = _cfg.Saved.AutostartApplied;
+                _autoStart.Checked = nowRegistered;
                 if (error != null)
                     MessageBox.Show("修改自启失败：\r\n" + error,
                         "memctl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -736,11 +834,152 @@ internal sealed class TrayContext : ApplicationContext
         }
     }
 
+    // ── 命令行能力的托盘入口 ────────────────────────────────────
+    // 全部在后台线程跑完再回 UI 线程弹窗：扫描磁盘、读偏好都可能要几秒，
+    // 卡在 UI 线程上会让托盘图标停止响应。
+
+    /// <summary>内存预算试算。用的就是 Budget.Evaluate，与命令行同一份公式。</summary>
+    private void ShowBudget()
+    {
+        RunInBackground("内存预算", () =>
+        {
+            Snapshot s = Snapshot.Sample();
+            BudgetReport r = Budget.Evaluate(_cfg, s, new BudgetRequest());
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("本机物理内存 " + r.TotalGB.ToString("F1") + " GB");
+            sb.AppendLine("留给系统   " + r.ReserveGB.ToString("F1") + " GB");
+            sb.AppendLine("能给 AE    " + r.AvailableGB.ToString("F1") + " GB");
+            sb.AppendLine();
+            sb.AppendLine("默认规格（1920×1080 @ 8bpc 40 层）");
+            sb.AppendLine("  单帧体积  " + r.FrameMB.ToString("F1") + " MB");
+            sb.AppendLine("  可缓存    " + r.CacheFrames.ToString("F0") + " 帧 / " + r.CacheSeconds.ToString("F0") + " 秒");
+            sb.AppendLine("  评估      " + r.Verdict);
+            sb.AppendLine("  建议      预览 1/" + r.PreviewDivisor + " 分辨率 · 并发 " + r.MaxFrames + " 路");
+            sb.AppendLine();
+            sb.AppendLine("按收益排序：");
+            foreach (string a in r.Actions) sb.AppendLine("  · " + a);
+            sb.AppendLine();
+            sb.AppendLine("改规格试算用命令行：memctl budget --w=3840 --h=2160 --depth=32 --layers=80");
+            return sb.ToString();
+        });
+    }
+
+    /// <summary>探测 AE 安装路径。走 AePaths.Scan，与 memctl detect 同一套扫描。</summary>
+    private void ShowDetect()
+    {
+        RunInBackground("探测 AE 安装路径", () =>
+        {
+            AeScanResult scan = AePaths.Scan(_cfg);
+            StringBuilder sb = new StringBuilder();
+
+            if (scan.Found.Count == 0)
+            {
+                sb.AppendLine("没有找到 AfterFX.exe。");
+                sb.AppendLine("可能是装在移动盘/U盘，或目录层级比扫描深度更深。");
+                sb.AppendLine();
+                sb.AppendLine("手动指定：memctl config --ae-root \"<安装目录>\"");
+                return sb.ToString();
+            }
+
+            sb.AppendLine("找到 " + scan.Found.Count + " 处安装：");
+            foreach (AeLocation loc in scan.Found)
+            {
+                sb.AppendLine();
+                sb.AppendLine("  " + loc.Exe);
+                sb.AppendLine("  安装目录  " + (loc.InstallDir ?? "未知"));
+                sb.AppendLine("  文件版本  " + (loc.Version ?? "读不到") + "   线索  " + loc.Source);
+            }
+            sb.AppendLine();
+            sb.AppendLine("指定其中之一：");
+            sb.AppendLine("  memctl config --ae-root \"" + (scan.Found[0].InstallDir ?? scan.Found[0].SupportFiles) + "\"");
+            sb.AppendLine();
+            sb.AppendLine("扫了 " + scan.DirsVisited + " 个目录，用时 " + scan.Seconds.ToString("F1") + " 秒" +
+                          (scan.Truncated ? "（撞到扫描上限，结果可能不全）" : ""));
+            return sb.ToString();
+        });
+    }
+
+    /// <summary>预渲染清单。读的是 memctl plan --emit 生成的报告文件。</summary>
+    private void ShowPlan()
+    {
+        RunInBackground("预渲染清单", () =>
+        {
+            PlanReport r = Plan.Read(_cfg);
+            if (r == null)
+            {
+                return "还没有分析结果。\n\n" +
+                       "两种做法：\n" +
+                       "  memctl plan --emit            在 AE 里跑一次脚本，得到逐合成清单（准确）\n" +
+                       "  memctl plan --scan=工程.aep   不打开 AE 的粗略体检（只有特征命中次数）";
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("按收益排序的预渲染清单：");
+            sb.AppendLine();
+            int i = 1;
+            foreach (PlanComp c in Plan.Rank(r, 12))
+            {
+                sb.AppendLine("  " + (i++).ToString().PadLeft(2) + ". " + c.name);
+                sb.AppendLine("      权重 " + c.weight.ToString("F1") +
+                              "   图层 " + c.layers + "   效果 " + c.effects +
+                              "   引用 " + c.used);
+            }
+            sb.AppendLine();
+            sb.AppendLine("只有被其它合成引用的才值得整体预渲染——根合成预渲染等于把成片再压一遍。");
+            sb.AppendLine("完整清单用命令行：memctl plan");
+            return sb.ToString();
+        });
+    }
+
+    /// <summary>导出诊断报告。生成的文件和命令行 memctl diag 是同一份。</summary>
+    private void ExportDiag()
+    {
+        RunInBackground("导出诊断报告", () =>
+        {
+            string text = Diag.Build(_cfg);
+            Directory.CreateDirectory(_cfg.ToolDir);
+            string path = Path.Combine(_cfg.ToolDir,
+                "diag-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
+            File.WriteAllText(path, text, new UTF8Encoding(true));
+            return "已生成诊断报告：\n\n" + path + "\n\n" +
+                   "大小 " + new FileInfo(path).Length + " 字节\n" +
+                   "只含路径与数值，不含文件内容，可以直接转发。";
+        });
+    }
+
+    /// <summary>
+    /// 后台跑一段可能很慢的活，做完再回 UI 线程弹窗。
+    /// 返回值就是要显示的正文；异常会被兜住并显示出来。
+    /// </summary>
+    private void RunInBackground(string title, Func<string> work)
+    {
+        if (Interlocked.CompareExchange(ref _manualActionBusy, 1, 0) != 0)
+        {
+            QueueBalloon("操作进行中", "请等当前手动操作完成后再试。", ToolTipIcon.Info);
+            return;
+        }
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string body;
+            bool failed = false;
+            try { body = work(); }
+            catch (Exception ex) { body = ex.Message; failed = true; }
+            finally { Interlocked.Exchange(ref _manualActionBusy, 0); }
+
+            PostUi(() => MessageBox.Show(body, title,
+                MessageBoxButtons.OK,
+                failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information));
+        });
+    }
+
     private void ExitApp()
     {
         _running = false;
         _ui.Stop();
         try { _panel?.Dispose(); } catch { }
+        try { _mini?.Dispose(); } catch { }
         try { _showEvent?.Dispose(); } catch { }
         _icon.Visible = false;
         _icon.Dispose();
@@ -750,36 +989,85 @@ internal sealed class TrayContext : ApplicationContext
 
     private void BuildIcons()
     {
-        _icons[Phase.Idle] = Make(Color.FromArgb(140, 140, 140));
-        _icons[Phase.Launching] = Make(Color.FromArgb(240, 170, 30));
-        _icons[Phase.Steady] = Make(Color.FromArgb(40, 190, 110));
-        _icons[Phase.Caching] = Make(Color.FromArgb(40, 170, 220));
-        _icons[Phase.Rendering] = Make(Color.FromArgb(225, 60, 60));
+        _icons[Phase.Idle] = Make(Color.FromArgb(140, 146, 158));
+        _icons[Phase.Launching] = Make(Palette.Amber);
+        _icons[Phase.Steady] = Make(Palette.Green);
+        _icons[Phase.Caching] = Make(Palette.Blue);
+        _icons[Phase.Rendering] = Make(Palette.Red);
     }
 
+    /// <summary>
+    /// 生成托盘图标。
+    ///
+    /// 一次画出 16/20/24/32/48 五个尺寸塞进同一个 Icon：Windows 会按当前
+    /// 缩放比例挑最合适的那一档。只给 16x16 的话，125% 屏上会被放大，
+    /// 圆点边缘发虚——这是通知区域图标最常见的糊法。
+    /// </summary>
     private static Icon Make(Color color)
     {
-        Bitmap bmp = new Bitmap(16, 16);
-        using (Graphics g = Graphics.FromImage(bmp))
+        int[] sizes = { 16, 20, 24, 32, 48 };
+
+        // 手工拼 ICO：ICONDIR + 若干 ICONDIRENTRY + 每张 PNG 图。
+        // 用 PNG 压缩而不是 BMP，48x48 那张 BMP 有 9 KB，PNG 只要几百字节。
+        using MemoryStream pngs = new MemoryStream();
+        List<(int size, int offset, int length)> entries = new List<(int, int, int)>();
+
+        foreach (int size in sizes)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using SolidBrush b = new SolidBrush(color);
-            g.FillEllipse(b, 2, 2, 12, 12);
-            using Pen p = new Pen(Color.FromArgb(60, Color.Black), 1);
-            g.DrawEllipse(p, 2, 2, 12, 12);
+            using Bitmap bmp = new Bitmap(size, size);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+
+                // 圆心留出 1/16 边距，避免贴边被系统裁掉
+                float inset = size / 16f;
+                float d = size - inset * 2;
+                using SolidBrush b = new SolidBrush(color);
+                g.FillEllipse(b, inset, inset, d, d);
+                // 深色描边：在浅色任务栏上也能看清轮廓
+                using Pen p = new Pen(Color.FromArgb(140, Color.Black), Math.Max(1f, size / 16f));
+                g.DrawEllipse(p, inset, inset, d, d);
+            }
+
+            using MemoryStream ms = new MemoryStream();
+            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+            byte[] bytes = ms.ToArray();
+
+            int offset = (int)pngs.Position;
+            pngs.Write(bytes, 0, bytes.Length);
+            entries.Add((size, offset, bytes.Length));
         }
-        IntPtr h = bmp.GetHicon();
-        try
+
+        byte[] pngData = pngs.ToArray();
+
+        using MemoryStream ico = new MemoryStream();
+        using BinaryWriter w = new BinaryWriter(ico);
+
+        // ICONDIR
+        w.Write((ushort)0);              // reserved
+        w.Write((ushort)1);              // type: 1 = icon
+        w.Write((ushort)entries.Count);
+
+        // ICONDIRENTRY[]
+        int dataStart = 6 + 16 * entries.Count;
+        foreach (var e in entries)
         {
-            using Icon fromHandle = Icon.FromHandle(h);
-            return (Icon)fromHandle.Clone();
+            w.Write((byte)(e.size >= 256 ? 0 : e.size));
+            w.Write((byte)(e.size >= 256 ? 0 : e.size));
+            w.Write((byte)0);            // 调色板数
+            w.Write((byte)0);            // reserved
+            w.Write((ushort)1);          // color planes
+            w.Write((ushort)32);         // 位深
+            w.Write(e.length);
+            w.Write(dataStart + e.offset);
         }
-        finally
-        {
-            Native.DestroyIcon(h);
-            bmp.Dispose();
-        }
+
+        w.Write(pngData);
+        w.Flush();
+
+        ico.Position = 0;
+        return new Icon(ico);
     }
 
     private static string Clip(string s, int max)
@@ -787,221 +1075,4 @@ internal sealed class TrayContext : ApplicationContext
         if (string.IsNullOrEmpty(s)) return "";
         return s.Length <= max ? s : s[..(max - 1)] + "…";
     }
-}
-
-/// <summary>
-/// 状态窗口。第一页是一秒刷新一次实时读数，第二页是内存预算试算。
-/// 独立成类是为了让 Form 自己管理计时器，避免托盘那边再挂一堆界面状态。
-/// </summary>
-internal sealed class StatusForm : Form
-{
-    private readonly Config _cfg;
-    private readonly Func<Outcome> _get;
-    private readonly Action _onClosed;
-    private readonly TextBox _live;
-    private readonly System.Windows.Forms.Timer _timer;
-    private readonly Label _budget;
-    private readonly ComboBox _res;
-    private readonly ComboBox _depth;
-    private readonly NumericUpDown _layers;
-
-    private static readonly (string label, int w, int h)[] Resolutions =
-    {
-        ("1080p 横屏 1920×1080", 1920, 1080),
-        ("2.5K 横屏 2560×1440", 2560, 1440),
-        ("4K 横屏 3840×2160", 3840, 2160),
-        ("1080p 竖屏 1080×1920", 1080, 1920)
-    };
-
-    public StatusForm(Config cfg, Func<Outcome> get, Action onClosed)
-    {
-        _cfg = cfg;
-        _get = get;
-        _onClosed = onClosed;
-
-        Text = "memctl 状态";
-        Width = 560; Height = 520;
-        StartPosition = FormStartPosition.CenterScreen;
-        MinimizeBox = false;
-        Font = new Font("Microsoft YaHei UI", 9F);
-
-        TabControl tabs = new TabControl { Dock = DockStyle.Fill };
-
-        // ── 实时 ──
-        TabPage pageLive = new TabPage("实时");
-        _live = new TextBox
-        {
-            Multiline = true,
-            ReadOnly = true,
-            Dock = DockStyle.Fill,
-            ScrollBars = ScrollBars.Vertical,
-            BorderStyle = BorderStyle.None,
-            Font = new Font("Consolas", 9.5F),
-            BackColor = Color.FromArgb(250, 250, 251)
-        };
-        pageLive.Controls.Add(_live);
-        tabs.TabPages.Add(pageLive);
-
-        // ── 预算 ──
-        TabPage pageBudget = new TabPage("预算");
-        TableLayoutPanel grid = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            Height = 116,
-            ColumnCount = 2,
-            Padding = new Padding(8)
-        };
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-
-        _res = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
-        foreach (var r in Resolutions) _res.Items.Add(r.label);
-        _res.SelectedIndex = 0;
-
-        _depth = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 240 };
-        _depth.Items.AddRange(new object[] { "8 bpc（默认，最省）", "16 bpc（翻倍）", "32 bpc（再翻倍）" });
-        _depth.SelectedIndex = 0;
-
-        _layers = new NumericUpDown { Minimum = 1, Maximum = 500, Value = 40, Width = 240 };
-
-        grid.Controls.Add(new Label { Text = "分辨率", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
-        grid.Controls.Add(_res, 1, 0);
-        grid.Controls.Add(new Label { Text = "位深", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 1);
-        grid.Controls.Add(_depth, 1, 1);
-        grid.Controls.Add(new Label { Text = "图层数", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 2);
-        grid.Controls.Add(_layers, 1, 2);
-
-        _budget = new Label
-        {
-            Dock = DockStyle.Fill,
-            Padding = new Padding(12),
-            Font = new Font("Consolas", 9.5F),
-            Text = ""
-        };
-        pageBudget.Controls.Add(_budget);
-        pageBudget.Controls.Add(grid);
-        tabs.TabPages.Add(pageBudget);
-
-        Controls.Add(tabs);
-
-        _res.SelectedIndexChanged += (_, _) => ComputeBudget();
-        _depth.SelectedIndexChanged += (_, _) => ComputeBudget();
-        _layers.ValueChanged += (_, _) => ComputeBudget();
-
-        _timer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _timer.Tick += (_, _) => RefreshLive();
-        _timer.Start();
-
-        RefreshLive();
-        ComputeBudget();
-        FormClosed += (_, _) => { _timer.Stop(); _onClosed?.Invoke(); };
-    }
-
-    private void RefreshLive()
-    {
-        Outcome o = _get();
-        if (o == null) return;
-
-        Snapshot s = o.Sample.System;
-        var (text, _) = PhaseOf(o.Phase);
-
-        List<string> lines = new List<string>
-        {
-            $"阶段      {text}",
-            $"依据      {o.Policy.Rationale}",
-            "",
-            $"物理      {s.UsedGB:F2} / {s.TotalGB:F2} GB   可用 {s.AvailGB:F2} GB",
-            $"提交      {s.CommitUsedGB:F2} / {s.CommitLimitGB:F2} GB   {s.CommitPct:F1}%",
-            $"意图      {(_cfg.Intent == Intent.Render ? "尽快渲完" : "流畅地剪")}",
-            ""
-        };
-
-        AeSignals ae = o.Sample.Ae;
-        if (ae.Exists)
-        {
-            lines.Add($"主编辑器  {ae.Name}   {ae.ProcessCount} 个进程");
-            lines.Add($"          常驻 {ae.WorkingSetMB:F0} MB   私有 {ae.PrivateMB:F0} MB");
-            lines.Add("");
-        }
-
-        lines.Add("常驻内存前 6");
-        int i = 0;
-        foreach (var g in o.Sample.Procs
-                     .GroupBy(p => p.Name)
-                     .Select(x => (name: x.Key, ws: x.Sum(p => p.WorkingSetMB)))
-                     .OrderByDescending(x => x.ws))
-        {
-            if (i++ >= 6) break;
-            lines.Add($"  {g.name,-22}{g.ws,7:F0} MB");
-        }
-
-        if (o.Result.Any)
-        {
-            lines.Add("");
-            lines.Add("最近一轮动作");
-            int j = 0;
-            foreach (ActionRecord a in o.Result.Actions)
-            {
-                if (j++ >= 6) { lines.Add("  …"); break; }
-                lines.Add($"  [{a.Tag}] {a.Target}");
-            }
-        }
-
-        string next = string.Join(Environment.NewLine, lines);
-        if (_live.Text != next) _live.Text = next;
-    }
-
-    private void ComputeBudget()
-    {
-        var r = Resolutions[Math.Max(0, _res.SelectedIndex)];
-        BudgetRequest req = new BudgetRequest
-        {
-            Width = r.w,
-            Height = r.h,
-            Depth = _depth.SelectedIndex switch { 1 => 16, 2 => 32, _ => 8 },
-            Layers = (int)_layers.Value,
-            Fps = 30
-        };
-
-        BudgetReport br = Budget.Evaluate(_cfg, Snapshot.Sample(), req);
-        _budget.Text =
-            $"工程      {req.Width}×{req.Height} @ {req.Depth}bpc   {req.Layers} 层" + Environment.NewLine +
-            $"单帧      {br.FrameMB:F1} MB" + Environment.NewLine +
-            $"可缓存    {br.CacheFrames:F0} 帧 / {br.CacheSeconds:F0} 秒预览" + Environment.NewLine +
-            $"评估      {br.Verdict}" + Environment.NewLine +
-            $"建议      预览 1/{br.PreviewDivisor} 分辨率 · 并发 {br.MaxFrames} 路" + Environment.NewLine +
-            Environment.NewLine +
-            "单帧体积是精确计算；秒数为量级估算。" + Environment.NewLine +
-            "逐合成清单请用 memctl plan。";
-
-        _budget.ForeColor = br.Verdict switch
-        {
-            "严重超预算" => Color.FromArgb(200, 40, 40),
-            "吃紧" => Color.FromArgb(180, 120, 0),
-            "可用" => Color.FromArgb(20, 120, 60),
-            _ => Color.FromArgb(20, 90, 140)
-        };
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
-        {
-            _timer?.Dispose();
-            _live?.Font?.Dispose();
-            _budget?.Font?.Dispose();
-            Font?.Dispose();
-        }
-        base.Dispose(disposing);
-    }
-
-    private static (string, Color) PhaseOf(Phase p) => p switch
-    {
-        Phase.Idle => ("空闲（AE 未运行）", Color.Gray),
-        Phase.Launching => ("启动 · 加载插件", Color.DarkOrange),
-        Phase.Steady => ("编辑 · 常规工作", Color.SeaGreen),
-        Phase.Caching => ("预览 · 正在吃内存", Color.SteelBlue),
-        Phase.Rendering => ("渲染 / 导出 · 峰值段", Color.Firebrick),
-        _ => ("未知", Color.Gray)
-    };
 }

@@ -142,6 +142,12 @@ public static class Native
     private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa,
         uint disp, uint flags, IntPtr tmpl);
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    public static extern int GetWindowLong(IntPtr hWnd, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    public static extern int SetWindowLong(IntPtr hWnd, int index, int newLong);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool DeviceIoControl(IntPtr hDevice, uint code,
         ref STORAGE_PROPERTY_QUERY inBuf, uint inSize,

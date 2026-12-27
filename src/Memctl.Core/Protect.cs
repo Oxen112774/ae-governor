@@ -34,6 +34,19 @@ public sealed class PressureReading
     public string Actual;
     public bool Known;
 
+    /// <summary>
+    /// 缓存盘剩余空间（GB），-1 = 没查到。
+    /// 单独存一份是为了让 Evaluate 不用再查一次盘——DriveInfo 查询是有 IO 成本的，
+    /// 而面板每秒都会重算一次保护建议。
+    /// </summary>
+    public double CacheFreeGB = -1;
+
+    /// <summary>磁盘缓存上限（GB），0 = 偏好里没设。</summary>
+    public double CacheMaxGB;
+
+    /// <summary>磁盘缓存目录。</summary>
+    public string CacheDir;
+
     public string ResourceText => Resource switch
     {
         PressureResource.Commit => "提交内存",
@@ -208,7 +221,11 @@ public static class Protect
                     Level = level,
                     Pct = pressure,
                     Known = true,
-                    Actual = $"缓存盘剩 {freeGB.ToString("F1", Inv)} GB（缓存上限 {(maxGB > 0 ? maxGB.ToString("F0", Inv) : cacheMaxRaw ?? "未设置")} GB，{cacheDir}）"
+                    Actual = $"缓存盘剩 {freeGB.ToString("F1", Inv)} GB（缓存上限 {(maxGB > 0 ? maxGB.ToString("F0", Inv) : cacheMaxRaw ?? "未设置")} GB，{cacheDir}）",
+                    // 这三个值带着走，Evaluate 生成建议时直接用，不必再查一次盘
+                    CacheFreeGB = freeGB,
+                    CacheMaxGB = maxGB,
+                    CacheDir = cacheDir
                 });
             }
         }
@@ -313,19 +330,33 @@ public static class Protect
 
                 case PressureResource.CacheDisk:
                 {
-                    string cacheDir = prefs?.Get("Disk Cache Controls", "Folder 7") ?? "";
-                    string cacheMaxRaw = prefs?.Get("Disk Cache Controls", "Max Size 3") ?? "未设置";
-                    double freeGB = -1;
-                    try
-                    {
-                        string root = Path.GetPathRoot(cacheDir);
-                        if (!string.IsNullOrEmpty(root))
-                            freeGB = new DriveInfo(root).AvailableFreeSpace / 1073741824.0;
-                    }
-                    catch { }
+                    // 复用读数里已经查好的剩余空间与缓存上限，不再重复访问磁盘。
+                    // 读数缺失时退回偏好里读，但盘余量取不到就如实说拿不到。
+                    string cacheDir = r.CacheDir ?? prefs?.Get("Disk Cache Controls", "Folder 7") ?? "";
+                    double maxGB = r.CacheMaxGB > 0
+                        ? r.CacheMaxGB
+                        : ParseGB(prefs?.Get("Disk Cache Controls", "Max Size 3"));
+                    double freeGB = r.CacheFreeGB;
 
-                    double maxGB = ParseGB(cacheMaxRaw);
-                    a.Headline = $"磁盘缓存所在盘只剩 {freeGB.ToString("F1", Inv)} GB，缓存上限 {(maxGB > 0 ? maxGB.ToString("F0", Inv) : cacheMaxRaw)} GB";
+                    if (freeGB < 0)
+                    {
+                        try
+                        {
+                            string root = Path.GetPathRoot(cacheDir);
+                            if (!string.IsNullOrEmpty(root))
+                                freeGB = new DriveInfo(root).AvailableFreeSpace / 1073741824.0;
+                        }
+                        catch { }
+                    }
+
+                    if (freeGB < 0)
+                    {
+                        a.Headline = "磁盘缓存所在盘的剩余空间读不到（" + cacheDir + "）";
+                        a.Steps.Add("在 AE 里调低磁盘缓存上限（偏好设置 → 媒体和磁盘缓存）");
+                        break;
+                    }
+
+                    a.Headline = $"磁盘缓存所在盘只剩 {freeGB.ToString("F1", Inv)} GB，缓存上限 {(maxGB > 0 ? maxGB.ToString("F0", Inv) : "未设置")} GB";
                     a.Steps.Add("在 AE 里调低磁盘缓存上限（偏好设置 → 媒体和磁盘缓存）");
                     a.Steps.Add("执行 memctl cache 查看占用（清理需加 --clean --yes）");
                     break;
@@ -461,6 +492,18 @@ public sealed class ProtectTracker
             }
         }
         return result;
+    }
+
+    /// <summary>
+    /// 忘掉所有档位记录。阈值改了之后调用。
+    ///
+    /// 不重置的话：用户把提交警告线从 82% 调到 70%，当前占用 75% 本该立刻提示，
+    /// 但追踪器还记着"没越线"，要等越过旧阈值才会重新开口。
+    /// 阈值刚改过时的判断本来就该重来一次。
+    /// </summary>
+    public void Reset()
+    {
+        _states.Clear();
     }
 
     private static void Emit(List<ProtectAdvice> result, State st, ProtectAdvice adv, DateTime now)

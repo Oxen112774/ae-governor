@@ -113,6 +113,15 @@ public sealed class SavedState
     public bool PagefileApplied { get; set; }
     public bool PriorityApplied { get; set; }
     public bool AutostartApplied { get; set; }
+    /// <summary>
+    /// 托盘自启是否已注册。
+    ///
+    /// 为什么要跟 AutostartApplied 分开：CLI 的 apply --autostart 与托盘菜单
+    /// 注册的是两个不同的任务（一个跑 daemon，一个跑托盘），以前却共用
+    /// 同一个任务名 memctl 和同一个标志位——两边互相覆盖，开一个关掉另一个，
+    /// 菜单上的勾还显示着错的状态。
+    /// </summary>
+    public bool TrayAutostartApplied { get; set; }
     /// <summary>v1.1.1 及更早只存了页文件路径列表；信息不足，不能据此安全回退。</summary>
     public string PagefileOriginal { get; set; }
     public PagefileBackup PagefileBackup { get; set; }
@@ -280,14 +289,56 @@ public sealed class Config
         }
     };
 
+    /// <summary>
+    /// 日志目录覆盖。留空表示跟随 <see cref="Root"/>。
+    ///
+    /// 为什么单独拎出来：日志是最容易撑爆一个盘的东西——每条干预、每次气泡
+    /// 都往里写，日积月累能到几十 MB。有些人的系统盘就是很紧，
+    /// 把日志挪到别的盘比什么都实际。
+    /// </summary>
+    public string LogsDir { get; set; }
+
+    /// <summary>
+    /// 黑匣子目录覆盖。留空表示跟随 <see cref="Root"/>。
+    ///
+    /// 黑匣子是排查闪退时唯一的现场记录，采样间隔只有几秒，
+    /// 体积比普通日志大一个量级——更需要放在空间充裕的地方。
+    /// </summary>
+    public string BlackBoxDir { get; set; }
+
+    /// <summary>
+    /// 取证包目录覆盖。留空表示跟随 <see cref="Root"/>。
+    ///
+    /// 取证包是发给别人看的成品，体积大（带 AE 日志尾部），
+    /// 放大了不适合发，放大了占地方。单独指定最实用。
+    /// </summary>
+    public string IncidentsDirOverride { get; set; }
+
     [JsonIgnore] public string ToolDir => Path.Combine(Root, "tool");
     [JsonIgnore] public string TempDir => Path.Combine(Root, "tmp");
     [JsonIgnore] public string CacheDir => Path.Combine(Root, "cache");
     [JsonIgnore] public string ConfigPath => Path.Combine(ToolDir, "memctl.json");
-    [JsonIgnore] public string LogPath => Path.Combine(ToolDir, "memctl.log");
-    [JsonIgnore] public string BlackBoxPath => Path.Combine(ToolDir, "blackbox.log");
-    [JsonIgnore] public string BlackBoxPrevPath => Path.Combine(ToolDir, "blackbox.prev.log");
-    [JsonIgnore] public string IncidentsDir => Path.Combine(ToolDir, "incidents");
+
+    /// <summary>普通日志路径。跟随 <see cref="LogsDir"/>，未指定时在工具目录下。</summary>
+    [JsonIgnore]
+    public string LogPath => Path.Combine(
+        string.IsNullOrWhiteSpace(LogsDir) ? ToolDir : LogsDir, "memctl.log");
+
+    /// <summary>黑匣子路径。跟随 <see cref="BlackBoxDir"/>，未指定时在工具目录下。</summary>
+    [JsonIgnore]
+    public string BlackBoxPath => Path.Combine(
+        string.IsNullOrWhiteSpace(BlackBoxDir) ? ToolDir : BlackBoxDir, "blackbox.log");
+
+    /// <summary>黑匣子的上一段。必须和 <see cref="BlackBoxPath"/> 同目录——轮转是整段搬移。</summary>
+    [JsonIgnore]
+    public string BlackBoxPrevPath => Path.Combine(
+        string.IsNullOrWhiteSpace(BlackBoxDir) ? ToolDir : BlackBoxDir, "blackbox.prev.log");
+
+    /// <summary>取证包目录。跟随 <see cref="IncidentsDirOverride"/>，未指定时在工具目录下。</summary>
+    [JsonIgnore]
+    public string IncidentsDir => string.IsNullOrWhiteSpace(IncidentsDirOverride)
+        ? Path.Combine(ToolDir, "incidents")
+        : IncidentsDirOverride;
 
     /// <summary>
     /// 上次观测到的 AE 进程状态。放在工具目录而不是日志目录：日志会被截断，
@@ -434,29 +485,86 @@ public sealed class Config
     public static Config Load()
     {
         string root = Environment.GetEnvironmentVariable("MEMCTL_ROOT");
-        string probe = string.IsNullOrWhiteSpace(root)
-            ? @"E:\var\tool\memctl.json"
-            : Path.Combine(root, "tool", "memctl.json");
 
-        Config cfg = null;
+        // 探测路径必须和写入路径（ConfigPath）同源。
+        // 以前这里硬编码 E:\var\tool\memctl.json，而写入走的是 cfg.ConfigPath
+        // ——后者在 E:\var 不可用时会回退到 %LOCALAPPDATA%\memctl。
+        // 两个路径不一致的直接后果：在没有 E 盘的机器上，用户改过的意图、
+        // AE 安装根、偏好目录每次启动都丢失（读不到自己刚写的文件）。
+        Config defaults = new Config();
+        string effectiveRoot = !string.IsNullOrWhiteSpace(root) ? root : defaults.Root;
+
+        // 候选依次尝试：
+        // 1) 环境变量指定的根
+        // 2) 默认根（E:\var 或回退目录）
+        // 3) 指针文件记着的根——工作根被用户改过时靠它找回配置
+        // 4) 老的 E:\var 位置——升级兼容
+        List<string> probes = new List<string>();
+        void AddProbe(string p)
+        {
+            if (!string.IsNullOrWhiteSpace(p) && !probes.Contains(p, StringComparer.OrdinalIgnoreCase))
+                probes.Add(p);
+        }
+
+        AddProbe(Path.Combine(effectiveRoot, "tool", "memctl.json"));
+        string pointerRoot = PathSettings.ReadPointer(defaults);
+        if (!string.IsNullOrWhiteSpace(pointerRoot))
+            AddProbe(Path.Combine(pointerRoot, "tool", "memctl.json"));
+        AddProbe(@"E:\var\tool\memctl.json");
+
+        string probe = probes.FirstOrDefault(p => File.Exists(p));
+        bool fromLegacy = probe != null && !probes[0].Equals(probe, StringComparison.OrdinalIgnoreCase);
+
+        Config cfg = defaults;
         bool invalidExisting = false;
         try
         {
-            if (File.Exists(probe))
+            if (probe != null)
             {
-                cfg = Parse(File.ReadAllText(probe));
-                invalidExisting = cfg == null;
+                Config parsed = Parse(File.ReadAllText(probe));
+                if (parsed == null) invalidExisting = true;
+                else
+                {
+                    cfg = parsed;
+                    if (!string.IsNullOrWhiteSpace(root)) cfg.Root = root;
+                    else if (!RootUsable(cfg.Root)) cfg.Root = effectiveRoot;
+                }
             }
         }
         catch { invalidExisting = true; }
 
-        cfg ??= new Config();
-        if (!string.IsNullOrWhiteSpace(root)) cfg.Root = root;
         if (invalidExisting)
             Log.Write(cfg.LogPath, "配置文件读取或解析失败，本次使用默认配置且保留原文件：" + probe);
+        else if (fromLegacy && probe != null)
+        {
+            // 从别的位置读到的（指针指向的根、或老位置），落到当前生效的位置，
+            // 以后不必再管兼容
+            try { cfg.Save(); Log.Write(cfg.LogPath, "已把配置迁移到 " + cfg.ConfigPath); }
+            catch { }
+        }
         else if (!File.Exists(cfg.ConfigPath))
             cfg.Save(); // 首次运行生成一份；已有文件不在启动时重写，免得把别人刚写的状态盖回去
+
+        // 指针始终记着当前生效的根——这样用户改了工作根，下次启动找得到
+        if (!string.IsNullOrWhiteSpace(cfg.Root))
+            PathSettings.WritePointer(cfg, cfg.Root);
+
         return cfg;
+    }
+
+    /// <summary>
+    /// 这个根目录还能不能当工作根用：能建出来、且写得到才算数。
+    /// 只判"目录存在"不够——挂载点掉了、权限被回收的目录都还存在但写不进去。
+    /// </summary>
+    private static bool RootUsable(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return false;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            return AePaths.CanWrite(dir);
+        }
+        catch { return false; }
     }
 
     /// <summary>
@@ -465,18 +573,31 @@ public sealed class Config
     /// </summary>
     public void Save()
     {
-        try
-        {
-            using FileStream lockStream = AcquireAdjustmentLock();
-            if (File.Exists(ConfigPath))
-            {
-                Config disk = Parse(File.ReadAllText(ConfigPath));
-                if (disk == null) throw new InvalidOperationException("配置文件无法解析，已拒绝覆盖。");
-                Saved = disk.Saved;
-            }
-            SaveOrThrow();
-        }
+        try { SaveOrThrowLocked(); }
         catch { }
+    }
+
+    /// <summary>
+    /// 保存普通设置，失败时抛异常。
+    ///
+    /// 为什么要单独一个会抛的版本：Save() 把异常吞掉是给"命令行顺手改个设置"
+    /// 用的——那会儿失败了也不该中断后续流程。但高级设置界面必须让用户知道
+    /// "没保存成功"，否则界面上显示的值和磁盘上的值就不一致了，
+    /// 用户会以为改上了其实没改。
+    ///
+    /// 锁内先取磁盘上的最新回退状态再写，否则托盘这类长期持有 Config 的调用方
+    /// 会把 CLI 刚写入的系统快照整份抹掉。
+    /// </summary>
+    public void SaveOrThrowLocked()
+    {
+        using FileStream lockStream = AcquireAdjustmentLock();
+        if (File.Exists(ConfigPath))
+        {
+            Config disk = Parse(File.ReadAllText(ConfigPath));
+            if (disk == null) throw new InvalidOperationException("配置文件无法解析，已拒绝覆盖。");
+            Saved = disk.Saved;
+        }
+        SaveOrThrow();
     }
 
     /// <summary>直接落盘。调用方必须已持有系统调整锁，并且确认 Saved 是磁盘上的最新状态。</summary>

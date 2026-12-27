@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using memctl.Core;
@@ -871,6 +872,83 @@ internal static class Program
 
         bool touched = false;
 
+        // ── 阈值设置：--set key=value，可重复 ──
+        // 走 Settings 那一套校验，和高级设置界面是同一份逻辑、同一份约束。
+        List<(string key, string raw)> setArgs = new List<(string, string)>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i].TrimStart('-');
+            string val = null;
+            if (string.Equals(a, "set", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                val = args[i + 1];
+                i++;
+            }
+            else if (a.StartsWith("set=", StringComparison.OrdinalIgnoreCase))
+            {
+                val = a[4..];
+            }
+            if (val == null) continue;
+
+            int eq = val.IndexOf('=');
+            if (eq <= 0)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  --set 的格式是 key=value，收到：" + val);
+                Console.ResetColor();
+                Console.WriteLine();
+                return 1;
+            }
+            setArgs.Add((val[..eq].Trim(), val[(eq + 1)..].Trim()));
+        }
+
+        if (setArgs.Count > 0)
+        {
+            Dictionary<string, double> values = new Dictionary<string, double>();
+            foreach (var (key, raw) in setArgs)
+            {
+                SettingDef def = Settings.Find(key);
+                if (def == null)
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.WriteLine("  不认识的参数：" + key);
+                    Console.ResetColor();
+                    Console.WriteLine("  用 memctl config --list 看全部可调项。");
+                    Console.WriteLine();
+                    return 1;
+                }
+                if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double num))
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.WriteLine("  " + def.Label + " 的值不是数字：" + raw);
+                    Console.ResetColor();
+                    Console.WriteLine();
+                    return 1;
+                }
+                values[def.Key] = num;
+            }
+
+            string problem = Settings.Apply(_cfg, values);
+            if (problem != null)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  没有写入：" + problem);
+                Console.ResetColor();
+                Console.WriteLine("  没有任何参数被改动。");
+                Console.WriteLine();
+                return 1;
+            }
+
+            touched = true;
+            foreach (var (key, raw) in setArgs)
+            {
+                SettingDef def = Settings.Find(key);
+                Console.WriteLine("  已设置 " + def.Label + " = " + raw +
+                                  (string.IsNullOrEmpty(def.Unit) ? "" : " " + def.Unit));
+            }
+            Console.WriteLine();
+        }
+
         if (aeRoot != null)
         {
             string p = aeRoot.Trim().TrimEnd('\\', '/');
@@ -949,6 +1027,110 @@ internal static class Program
             }
         }
 
+        // ── 数据目录：日志 / 黑匣子 / 取证包 ──
+        // 这三个只是"往哪写"，不含配置本身，所以改动很轻。
+        string logsDir = ArgValue(args, "logs-dir");
+        string blackBoxDir = ArgValue(args, "blackbox-dir");
+        string incidentsDir = ArgValue(args, "incidents-dir");
+        string rootDir = ArgValue(args, "root");
+
+        if (logsDir != null)
+        {
+            string problem = PathSettings.ChangeDataDir(_cfg.LogsDir, logsDir);
+            if (problem != null)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  没有写入：日志目录 " + problem);
+                Console.ResetColor();
+                Console.WriteLine();
+                return 1;
+            }
+            _cfg.LogsDir = logsDir.Trim().TrimEnd('\\', '/');
+            _cfg.Save();
+            touched = true;
+            Console.WriteLine("  日志目录 → " + (string.IsNullOrWhiteSpace(_cfg.LogsDir) ? "跟随默认" : _cfg.LogsDir));
+            Console.WriteLine("             日志文件 " + _cfg.LogPath);
+        }
+
+        if (blackBoxDir != null)
+        {
+            string problem = PathSettings.ChangeDataDir(_cfg.BlackBoxDir, blackBoxDir);
+            if (problem != null)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  没有写入：黑匣子目录 " + problem);
+                Console.ResetColor();
+                Console.WriteLine();
+                return 1;
+            }
+            _cfg.BlackBoxDir = blackBoxDir.Trim().TrimEnd('\\', '/');
+            _cfg.Save();
+            touched = true;
+            Console.WriteLine("  黑匣子目录 → " + (string.IsNullOrWhiteSpace(_cfg.BlackBoxDir) ? "跟随默认" : _cfg.BlackBoxDir));
+            Console.WriteLine("               黑匣子文件 " + _cfg.BlackBoxPath);
+        }
+
+        if (incidentsDir != null)
+        {
+            string problem = PathSettings.ChangeDataDir(_cfg.IncidentsDirOverride, incidentsDir);
+            if (problem != null)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  没有写入：取证包目录 " + problem);
+                Console.ResetColor();
+                Console.WriteLine();
+                return 1;
+            }
+            _cfg.IncidentsDirOverride = incidentsDir.Trim().TrimEnd('\\', '/');
+            _cfg.Save();
+            touched = true;
+            Console.WriteLine("  取证包目录 → " + (string.IsNullOrWhiteSpace(_cfg.IncidentsDirOverride) ? "跟随默认" : _cfg.IncidentsDirOverride));
+        }
+
+        // ── 工作根目录：唯一有副作用的一项，配置文件会跟着搬 ──
+        if (rootDir != null)
+        {
+            string moveNote;
+            string problem = PathSettings.ChangeRoot(_cfg, rootDir, out moveNote);
+            if (problem != null)
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine("  没有写入：工作根目录 " + problem);
+                Console.ResetColor();
+                Console.WriteLine("  没有任何改动。");
+                Console.WriteLine();
+                return 1;
+            }
+            touched = true;
+            Console.WriteLine("  " + (moveNote ?? ("工作根 → " + _cfg.Root)));
+        }
+
+        // --list 放在最后执行：这样 "--set x=1 --list" 能看到刚改完的值，
+        // 而不是被 --list 抢先返回、把设置跳过去。
+        bool list = false;
+        foreach (string a in args)
+            if (string.Equals(a.TrimStart('-'), "list", StringComparison.OrdinalIgnoreCase)) list = true;
+
+        if (list)
+        {
+            Console.WriteLine();
+            Console.WriteLine("可调阈值（memctl config --set key=value 改，面板「高级设置」里也能改）");
+            Console.WriteLine(new string('─', 74));
+            foreach (SettingDef def in Settings.All())
+            {
+                string unit = string.IsNullOrEmpty(def.Unit) ? "" : " " + def.Unit;
+                Console.WriteLine("  " + def.Key.PadRight(18) +
+                                  def.Get(_cfg).ToString("0.##").PadLeft(8) + unit +
+                                  "   " + def.Label);
+                Console.WriteLine("  " + new string(' ', 18) + new string(' ', 8) + "   " + def.Hint);
+            }
+            Console.WriteLine(new string('─', 74));
+            Console.WriteLine("  改一个：memctl config --set commit.warn=75");
+            Console.WriteLine("  改多个：memctl config --set commit.warn=75 --set trim.idle=30");
+            Console.WriteLine();
+            return 0;
+        }
+
         return PrintConfig(touched);
     }
 
@@ -958,6 +1140,11 @@ internal static class Program
         Report.Report.Head(afterChange ? "配置已更新 · 当前生效" : "当前配置");
         Report.Report.Rule();
         Console.WriteLine("  配置文件      " + _cfg.ConfigPath);
+        Console.WriteLine("  工作根        " + _cfg.Root);
+        Console.WriteLine("  日志目录      " + (_cfg.LogsDir ?? "（跟随默认）") + "   → " + _cfg.LogPath);
+        Console.WriteLine("  黑匣子目录    " + (_cfg.BlackBoxDir ?? "（跟随默认）") + "   → " + _cfg.BlackBoxPath);
+        Console.WriteLine("  取证包目录    " + (_cfg.IncidentsDirOverride ?? "（跟随默认）") + "   → " + _cfg.IncidentsDir);
+        Console.WriteLine();
 
         Console.WriteLine("  AE 安装根目录");
         foreach (PathChoice c in _cfg.ResolveAeRoots())
@@ -986,6 +1173,8 @@ internal static class Program
 
         Report.Report.Rule();
         Console.WriteLine("  改路径  memctl config --ae-root <安装根目录> | --prefs-dir <偏好根> | --clear");
+        Console.WriteLine("          memctl config --logs-dir <目录> | --blackbox-dir <目录> | --incidents-dir <目录>");
+        Console.WriteLine("          memctl config --root <工作根>          （配置文件会一起搬过去）");
         Console.WriteLine("  找路径  memctl detect");
         Console.WriteLine();
         return 0;
@@ -1518,26 +1707,28 @@ Write-Output ('MEMCTL-SNAPSHOT:' + (ConvertTo-Json -InputObject $snapshot -Compr
 
     private static void ApplyAutostart()
     {
-        string tr = $"\"{ExePath}\" daemon";
-        var r = Run("schtasks.exe", $"/Create /TN memctl /TR {tr} /SC ONLOGON /RL HIGHEST /F");
-        if (r.code == 0)
+        // 走统一入口：任务名与托盘那条分开，两边不会互相覆盖。
+        if (!Autostart.Apply(Autostart.Mode.Daemon, ExePath, out string error))
         {
-            _cfg.Saved.AutostartApplied = true;
-            _cfg.SaveOrThrow();
-            Console.WriteLine("  [完成] 已注册登录自启：任务计划程序 → memctl");
+            Console.WriteLine("  [失败] 注册自启失败：" + (error ?? "未知原因"));
+            Console.WriteLine("         注册任务计划里的登录任务需要管理员权限。");
+            return;
         }
-        else
-        {
-            Console.WriteLine("  [失败] 注册自启需要管理员权限：" + r.output.Trim());
-        }
+
+        _cfg.Saved.AutostartApplied = true;
+        _cfg.SaveOrThrow();
+        Console.WriteLine("  [完成] 已注册登录自启：任务计划程序 → " + Autostart.DaemonTaskName);
+        Console.WriteLine("         跑的是 memctl daemon（无界面常驻）。");
     }
 
     private static void UndoAutostart()
     {
-        var r = Run("schtasks.exe", "/Delete /TN memctl /F");
+        bool ok = Autostart.Remove(Autostart.Mode.Daemon, out string error);
         _cfg.Saved.AutostartApplied = false;
         _cfg.SaveOrThrow();
-        Console.WriteLine(r.code == 0 ? "  [还原] 已移除自启任务" : "  [跳过] 没有找到自启任务");
+        Console.WriteLine(ok
+            ? "  [还原] 已移除自启任务 " + Autostart.DaemonTaskName
+            : "  [跳过] 没有找到自启任务" + (error == null ? "" : "（" + error + "）"));
     }
 
     // ── 工具 ──────────────────────────────────────────────────────

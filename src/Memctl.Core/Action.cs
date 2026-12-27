@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using memctl.Probe;
 
 namespace memctl.Core;
@@ -50,8 +51,24 @@ public sealed class Executor
     private DateTime _lastTrim = DateTime.MinValue;
     private DateTime _lastPriority = DateTime.MinValue;
 
-    /// <summary>记录已经施加过的优先级，避免每轮都重复下发、把日志和界面刷满。</summary>
-    private readonly Dictionary<int, (uint mem, uint cpu)> _applied = new();
+    /// <summary>
+    /// 已经施加过的优先级，用来避免每轮都重复下发、把日志和界面刷满。
+    ///
+    /// 键必须是"进程实例"而不是"PID"：Windows 会回收并复用 PID，
+    /// 只按 PID 记账的话，新进程会继承前任的记录而被判定为"已设置过"，
+    /// 于是它的内存优先级从来没被真正改过。
+    /// 这里记下进程名与启动时间，两者合起来才能唯一认出一个进程实例。
+    /// </summary>
+    private readonly Dictionary<int, AppliedRecord> _applied = new();
+
+    private sealed class AppliedRecord
+    {
+        public uint Mem;
+        public uint Cpu;
+        public string Name;
+        /// <summary>进程启动时刻（UTC）。读不到时为 null，此时退化为只比进程名。</summary>
+        public DateTime? StartUtc;
+    }
 
     public void ResetCooldowns()
     {
@@ -71,10 +88,67 @@ public sealed class Executor
         return r;
     }
 
+    /// <summary>
+    /// 判断"现在这个 PID 上的进程"是不是当初施加优先级时的那个进程实例。
+    ///
+    /// 先比进程名：名字不同肯定不是同一个进程，代价为零。
+    /// 名字相同再比启动时间——同名程序重启后 PID 可能被复用，
+    /// 这时启动时间对不上，就说明这是个新实例，之前的记录对它无效。
+    /// </summary>
+    private bool IsSameInstance(int pid, string name, DateTime? startUtc)
+    {
+        try
+        {
+            using Process p = Process.GetProcessById(pid);
+            if (!string.Equals(p.ProcessName, name, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!startUtc.HasValue) return true;   // 启动时间读不到时只能认到名字这一层
+
+            try
+            {
+                DateTime now = p.StartTime.ToUniversalTime();
+                // 相差 2 秒以内视为同一次启动：不同源的时间戳精度不同，
+                // 差一个零头不该当成两个进程。
+                return Math.Abs((now - startUtc.Value).TotalSeconds) < 2;
+            }
+            catch { return true; }
+        }
+        catch { return false; }
+    }
+
+    /// <summary>启动时刻。读不到就返回 null（部分进程受保护，StartTime 会抛）。</summary>
+    private static DateTime? StartUtcOf(int pid)
+    {
+        try
+        {
+            using Process p = Process.GetProcessById(pid);
+            return p.StartTime.ToUniversalTime();
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// 清掉本轮采样里已经不存在的进程记录。
+    /// 不清的话字典会随着系统里进程的生灭无限增长（托盘常驻几个月就是几万个条目）。
+    /// </summary>
+    private void PruneApplied(List<ProcEntry> alive)
+    {
+        if (_applied.Count == 0) return;
+        HashSet<int> live = new HashSet<int>();
+        foreach (ProcEntry p in alive)
+            if (p != null && p.Pid > 0) live.Add(p.Pid);
+
+        List<int> dead = new List<int>();
+        foreach (int pid in _applied.Keys)
+            if (!live.Contains(pid)) dead.Add(pid);
+        foreach (int pid in dead) _applied.Remove(pid);
+    }
+
     private void SweepPriorities(Sample s, PhasePolicy policy, Config cfg, ActionResult r, bool force)
     {
         if (!force && (DateTime.UtcNow - _lastPriority).TotalSeconds < 10) return;
         _lastPriority = DateTime.UtcNow;
+
+        PruneApplied(s.Procs);
 
         foreach (ProcEntry p in s.Procs)
         {
@@ -83,14 +157,21 @@ public sealed class Executor
             if (p.IsEditor)
             {
                 if (_applied.TryGetValue(p.Pid, out var cur) &&
-                    cur.mem == policy.EditorMemoryPriority && cur.cpu == policy.EditorCpuPriority)
+                    cur.Mem == policy.EditorMemoryPriority && cur.Cpu == policy.EditorCpuPriority &&
+                    IsSameInstance(p.Pid, p.Name, cur.StartUtc))
                     continue;
 
                 bool mem = Native.SetMemoryPriority(p.Pid, policy.EditorMemoryPriority, out _);
                 bool cpu = Native.SetPriority(p.Pid, policy.EditorCpuPriority, out _);
                 if (mem || cpu)
                 {
-                    _applied[p.Pid] = (policy.EditorMemoryPriority, policy.EditorCpuPriority);
+                    _applied[p.Pid] = new AppliedRecord
+                    {
+                        Mem = policy.EditorMemoryPriority,
+                        Cpu = policy.EditorCpuPriority,
+                        Name = p.Name,
+                        StartUtc = StartUtcOf(p.Pid)
+                    };
                     r.Actions.Add(new ActionRecord
                     {
                         Kind = ActionKind.MemoryPriority,
@@ -107,12 +188,19 @@ public sealed class Executor
             if (p.IdleSeconds < cfg.IdleSeconds) continue;
 
             if (_applied.TryGetValue(p.Pid, out var done) &&
-                done.mem == policy.BackgroundMemoryPriority)
+                done.Mem == policy.BackgroundMemoryPriority &&
+                IsSameInstance(p.Pid, p.Name, done.StartUtc))
                 continue;
 
             if (Native.SetMemoryPriority(p.Pid, policy.BackgroundMemoryPriority, out _))
             {
-                _applied[p.Pid] = (policy.BackgroundMemoryPriority, 0);
+                _applied[p.Pid] = new AppliedRecord
+                {
+                    Mem = policy.BackgroundMemoryPriority,
+                    Cpu = 0,
+                    Name = p.Name,
+                    StartUtc = StartUtcOf(p.Pid)
+                };
                 r.Actions.Add(new ActionRecord
                 {
                     Kind = ActionKind.MemoryPriority,

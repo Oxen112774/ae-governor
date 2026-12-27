@@ -61,6 +61,94 @@ public sealed class ProcEntry
     public double SwappedRatio => WorkingSet <= 0 ? 0 : PrivateBytes / (double)WorkingSet;
 }
 
+/// <summary>
+/// 进程映像路径缓存。
+///
+/// 为什么需要它：<c>Process.MainModule</c> 在 Windows 上要 OpenProcess 再读目标进程的
+/// 远程内存（PEB 里的 ImagePathName），几百个进程走一遍，光这一项就能吃掉整轮采样的大半时间，
+/// 而且大量受保护的系统进程读不到，每次都是一次抛异常的完整失败流程。
+///
+/// 同一个进程名的映像路径是稳定的（同名进程指向同一个 exe），所以按"进程名"缓存一次就够：
+/// 之后每轮采样都只是字典查表。
+///
+/// 负结果也要缓存：读不到的进程每次都重试，等于每秒重犯几十次同样的错。
+///
+/// TTL 是为了兜住"软件换了安装位置"的情况——过了有效期重新查一次，代价可以接受。
+/// </summary>
+public sealed class ExePathCache
+{
+    private sealed class Entry
+    {
+        public string Path;      // null 表示查不到
+        public DateTime At;
+    }
+
+    /// <summary>缓存有效期（秒）。</summary>
+    public const int DefaultTtlSeconds = 300;
+
+    private readonly Dictionary<string, Entry> _map = new(StringComparer.OrdinalIgnoreCase);
+    private readonly int _ttlSeconds;
+
+    public ExePathCache(int ttlSeconds = DefaultTtlSeconds) => _ttlSeconds = Math.Max(1, ttlSeconds);
+
+    /// <summary>命中次数与未命中次数。自检用它断言"第二轮不再碰磁盘"。</summary>
+    public int Hits { get; private set; }
+    public int Misses { get; private set; }
+
+    public int Count => _map.Count;
+
+    /// <summary>
+    /// 取路径。probe 只在缓存无效时才会被调用——这是这个类存在的全部意义。
+    /// </summary>
+    public string Resolve(string name, Func<string> probe)
+    {
+        if (string.IsNullOrEmpty(name)) return null;
+
+        DateTime now = DateTime.UtcNow;
+        if (_map.TryGetValue(name, out Entry e) &&
+            (now - e.At).TotalSeconds < _ttlSeconds)
+        {
+            Hits++;
+            return e.Path;
+        }
+
+        Misses++;
+        string path = null;
+        try { path = probe?.Invoke(); }
+        catch { path = null; }
+
+        _map[name] = new Entry { Path = path, At = now };
+        return path;
+    }
+
+    /// <summary>
+    /// 缓存里有没有这个名字的有效条目。
+    /// 不计入命中/未命中统计——统计由 Resolve 与 Store 负责，避免同一次访问记两笔。
+    /// </summary>
+    public bool Has(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        return _map.TryGetValue(name, out Entry e) &&
+               (DateTime.UtcNow - e.At).TotalSeconds < _ttlSeconds;
+    }
+
+    /// <summary>
+    /// 用已经取好的路径写进缓存（不经过 probe）。
+    /// 调用方在 Dispose 之前拿到了路径，用这个入口登记，
+    /// 免得闭包去引用一个已经释放的进程对象。
+    /// </summary>
+    public string Store(string name, string path)
+    {
+        if (string.IsNullOrEmpty(name)) return path;
+        Misses++;
+        _map[name] = new Entry { Path = path, At = DateTime.UtcNow };
+        return path;
+    }
+
+    /// <summary>丢掉全部缓存。改了路径策略或怀疑拿到过期值时调用。</summary>
+    public void Clear() => _map.Clear();
+}
+
 /// <summary>从外部能观测到的、关于 AE 的一组信号。这里没有一项是猜的。</summary>
 public sealed class AeSignals
 {
@@ -124,6 +212,11 @@ public sealed class Sampler
     private readonly SignalHistory _afterFxHistory = new();
     private DateTime _lastFrame = DateTime.MinValue;
 
+    /// <summary>
+    /// 进程映像路径缓存。见 ExePathCache 的说明：MainModule 每轮全量查询太贵。
+    /// </summary>
+    private readonly ExePathCache _exeCache = new();
+
     public Sample Collect(Config cfg)
     {
         int fg = Native.ForegroundPid();
@@ -141,7 +234,26 @@ public sealed class Sampler
                 try { e.WorkingSet = p.WorkingSet64; } catch { }
                 try { e.PrivateBytes = p.PrivateMemorySize64; } catch { }
                 try { e.Cpu = p.TotalProcessorTime; } catch { }
-                try { if (p.MainModule != null) e.Exe = p.MainModule.FileName; } catch { }
+
+                // 映像路径按进程名缓存，只有 AE 例外：
+                // 面板要显示 AE 的真实安装目录，AE 换了位置必须立刻反映出来。
+                //
+                // 缓存未命中时必须在 Dispose 之前把路径取出来，
+                // 之后再登记进缓存——不能在闭包里引用 Process 对象。
+                if (string.Equals(e.Name, "AfterFX", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { if (p.MainModule != null) e.Exe = p.MainModule.FileName; } catch { }
+                }
+                else if (_exeCache.Has(e.Name))
+                {
+                    e.Exe = _exeCache.Resolve(e.Name, null);
+                }
+                else
+                {
+                    string real = null;
+                    try { real = p.MainModule?.FileName; } catch { }
+                    e.Exe = _exeCache.Store(e.Name, real);
+                }
 
                 double elapsed = 0;
                 double cpuDelta = 0;

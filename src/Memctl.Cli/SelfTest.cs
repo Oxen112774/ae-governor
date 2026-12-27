@@ -74,6 +74,10 @@ public static partial class SelfTest
             "斜率 50 MB/s");
         Check("前台 + CPU 30% → 预览缓存",
             m.Classify(Ae(1, 30, 0, fg: true)) == Phase.Caching);
+        // 后台吃 CPU 不算预览缓存：AE 在后台时那点 CPU 更可能是脚本或后台渲染，
+        // 它并没有攒下可被回收的帧缓存。判定条件与 CacheCpuPercent 的注释一致。
+        Check("后台 + CPU 30% → 编辑（不是预览缓存）",
+            m.Classify(Ae(1, 30, 0, fg: false)) == Phase.Steady);
         Check("CPU 5% → 编辑", m.Classify(Ae(1, 5, 0)) == Phase.Steady);
 
         Console.WriteLine();
@@ -474,6 +478,10 @@ public static partial class SelfTest
         RunEnvCheckTests();
         RunBlackBoxTests();
         RunProtectTests();
+        RunRegression();
+        RunSettingsTests();
+        RunMiniTests();
+        RunPathTests();
         RunProcessTests();
 
         // 版本与默认工作根

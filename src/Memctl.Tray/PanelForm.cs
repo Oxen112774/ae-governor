@@ -10,41 +10,63 @@ namespace memctl.tray;
 /// <summary>
 /// 面板配色。全部按规格书写死，不从系统主题取色：
 /// 这一屏是用来"扫一眼确认状态"的，颜色一多就没了重点，只剩装饰。
+///
+/// 为什么是浅色而且柔和：
+/// 1) 浅色。AE 2024 之后的界面是深色，但**这个面板是独立窗口**，
+///    不贴在 AE 的界面上，而是浮在桌面上——深色面板在浅色桌面上会很跳。
+///    而且浅色底上的数字更接近"仪表盘"而不是"控制台"，扫一眼更轻松。
+/// 2) 柔和。纯白卡片 + 纯黑文字是最刺眼的一种搭配，长时间看很累。
+///    这里把底色压成暖灰、正文压成深灰而不是纯黑、边框再淡一档，
+///    整体对比度降下来，看着像纸而不是像屏幕。
+/// 3) 状态色降饱和。饱和度拉满的红绿在浅底上很跳，
+///    这里的红是"陶土红"而不是"警报红"——照样一眼能分辨，但不刺眼。
 /// </summary>
 internal static class Palette
 {
-    public static readonly Color Bg = Color.FromArgb(0xF2, 0xF4, 0xF7);
-    public static readonly Color Card = Color.White;
-    public static readonly Color Line = Color.FromArgb(0xE3, 0xE6, 0xEA);
-    public static readonly Color Track = Color.FromArgb(0xEE, 0xF0, 0xF3);
-    public static readonly Color Fg = Color.FromArgb(0x22, 0x26, 0x2B);
-    public static readonly Color Dim = Color.FromArgb(0x6B, 0x72, 0x80);
-    public static readonly Color Mute = Color.FromArgb(0x9A, 0xA3, 0xAD);
+    // 底色层次：页面 → 卡片 → 轨道。
+    // 卡片比页面亮一点点（不是纯白），轨道比卡片略深一点。
+    // 三层都带一点暖调，避免冷灰带来的"机房感"。
+    public static readonly Color Bg = Color.FromArgb(0xF4, 0xF2, 0xEE);
+    public static readonly Color Card = Color.FromArgb(0xFC, 0xFB, 0xF9);
+    public static readonly Color Line = Color.FromArgb(0xE7, 0xE3, 0xDC);
+    public static readonly Color Track = Color.FromArgb(0xEE, 0xEA, 0xE3);
 
-    public static readonly Color Blue = Color.FromArgb(0x3B, 0x82, 0xF6);
-    public static readonly Color Green = Color.FromArgb(0x18, 0xA0, 0x58);
-    public static readonly Color Amber = Color.FromArgb(0xC7, 0x7C, 0x12);
-    public static readonly Color Red = Color.FromArgb(0xD9, 0x4A, 0x4A);
+    // 文字层次：正文 → 次要 → 最弱。
+    // 正文用深灰（#3A3936）而不是纯黑：纯黑在浅底上边缘太硬。
+    public static readonly Color Fg = Color.FromArgb(0x3A, 0x39, 0x36);
+    public static readonly Color Dim = Color.FromArgb(0x74, 0x71, 0x6B);
+    public static readonly Color Mute = Color.FromArgb(0xA3, 0x9E, 0x96);
 
-    public static readonly Color BlueSoft = Color.FromArgb(0xEF, 0xF5, 0xFF);
-    public static readonly Color GreenSoft = Color.FromArgb(0xEE, 0xFA, 0xF3);
-    public static readonly Color AmberSoft = Color.FromArgb(0xFD, 0xF6, 0xE9);
-    public static readonly Color RedSoft = Color.FromArgb(0xFD, 0xF0, 0xF0);
+    // 状态色。饱和度都压了一档——浅底上要的是"能分辨"而不是"能看见"。
+    public static readonly Color Blue = Color.FromArgb(0x5B, 0x8C, 0xC4);
+    public static readonly Color Green = Color.FromArgb(0x5C, 0x9E, 0x74);
+    public static readonly Color Amber = Color.FromArgb(0xC0, 0x92, 0x43);
+    public static readonly Color Red = Color.FromArgb(0xC9, 0x63, 0x5E);
+
+    // 标签底色：同一色相淡淡地铺一层，只留一点色味。
+    public static readonly Color BlueSoft = Color.FromArgb(0xEC, 0xF1, 0xF7);
+    public static readonly Color GreenSoft = Color.FromArgb(0xED, 0xF4, 0xEF);
+    public static readonly Color AmberSoft = Color.FromArgb(0xF9, 0xF3, 0xE6);
+    public static readonly Color RedSoft = Color.FromArgb(0xFA, 0xEE, 0xEC);
 }
 
 /// <summary>
 /// 字体与绘制小工具。字体用点数（pt）创建，GDI+ 会按屏幕 DPI 换算成像素，
 /// 所以高分屏上字号自动变大，不需要每个 DPI 造一份。
+///
+/// 字体族写的是 "Microsoft YaHei UI"：面板正文全是中文，Segoe UI 没有中文字形，
+/// 会 fallback 到系统默认中文字体（多半是宋体），细笔画在深色底上会发虚。
+/// 雅黑在 Windows 7 之后都是随系统装的，中文与西文都有专门的字形。
 /// </summary>
 internal static class UiKit
 {
     /// <summary>正文 9.5pt。规格书要求全篇统一，只在标题上换字重。</summary>
-    public static readonly Font Base = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+    public static readonly Font Base = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
 
     /// <summary>卡片标题 9pt 加粗。</summary>
-    public static readonly Font Title = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
+    public static readonly Font Title = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
 
-    public static readonly Font Strong = new Font("Segoe UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
+    public static readonly Font Strong = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
 
     /// <summary>
     /// 设计像素（96 DPI 下的数值）。
@@ -88,7 +110,7 @@ internal sealed class Bar : Control
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
-        BackColor = Color.White;
+        BackColor = Palette.Card;
         Height = Math.Max(5, UiKit.Px(6));
         TabStop = false;
     }
@@ -136,7 +158,7 @@ internal sealed class Dot : Control
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
-        BackColor = Color.White;
+        BackColor = Palette.Card;
         int dot = Math.Max(8, UiKit.Px(8));
         Size = new Size(dot, dot);
         TabStop = false;
@@ -173,7 +195,7 @@ internal sealed class Badge : Control
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
-        BackColor = Color.White;
+        BackColor = Palette.Card;
         Font = UiKit.Base;
         TabStop = false;
         Height = Math.Max(18, UiKit.Px(20));
@@ -227,7 +249,7 @@ internal sealed class WrapLabel : Label
     {
         Text = text ?? "";
         ForeColor = color;
-        BackColor = Color.White;
+        BackColor = Palette.Card;
         AutoSize = true;
         UseMnemonic = false;      // 路径里的 & 不该被当成快捷键前缀
         ReservedWidth = reservedWidth;
@@ -266,7 +288,7 @@ internal sealed class Card : Panel
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0)
         };
         Body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -279,7 +301,7 @@ internal sealed class Card : Panel
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0, 0, 0, 12)
         };
         head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -291,7 +313,7 @@ internal sealed class Card : Panel
             Text = title,
             Font = UiKit.Title,
             ForeColor = Palette.Fg,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0)
@@ -300,7 +322,7 @@ internal sealed class Card : Panel
         {
             Text = "",
             ForeColor = Palette.Mute,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Anchor = AnchorStyles.Right,
             Margin = new Padding(8, 0, 0, 0)
@@ -333,7 +355,7 @@ internal sealed class Card : Panel
         // 0.5px 偏移让 1px 边框落在像素中心，避免发虚
         RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
         using GraphicsPath path = UiKit.Round(r, 8f);
-        using (SolidBrush fill = new SolidBrush(Color.White))
+        using (SolidBrush fill = new SolidBrush(Palette.Card))
             g.FillPath(fill, path);
         using (Pen pen = new Pen(Palette.Line, 1f))
             g.DrawPath(pen, path);
@@ -396,6 +418,19 @@ internal sealed class PanelForm : Form
     private readonly Dictionary<string, Label> _budgetValues = new Dictionary<string, Label>();
     private readonly WrapLabel _budgetNote;
 
+    // 进程
+    private readonly TableLayoutPanel _procList;
+    private string _procShown;
+
+    // 高级设置
+    private readonly SettingsCard _settings;
+
+    // 基础设置（路径类）
+    private readonly BasicsCard _basics;
+
+    /// <summary>配置被改了之后通知外部（托盘那边要重置边沿触发状态）。</summary>
+    private readonly Action _onConfigChanged;
+
     // 建议
     private readonly TableLayoutPanel _adviceList;
     private string _adviceShown;
@@ -416,10 +451,11 @@ internal sealed class PanelForm : Form
 
     private UiState _current;
 
-    public PanelForm(Config cfg, Func<Outcome> latest)
+    public PanelForm(Config cfg, Func<Outcome> latest, Action onConfigChanged = null)
     {
         _cfg = cfg;
         _latest = latest;
+        _onConfigChanged = onConfigChanged;
 
         // 标准标题栏 + 可缩放。不自绘标题栏：贴边、最大化、DPI 缩放这些系统行为
         // 一旦自己接管就会逐个出问题，而这套面板的价值全在内容上。
@@ -445,7 +481,7 @@ internal sealed class PanelForm : Form
             Height = Px(46),
             ColumnCount = 2,
             RowCount = 1,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Padding = new Padding(Px(20), 0, Px(18), 0),
             Margin = new Padding(0)
         };
@@ -458,7 +494,7 @@ internal sealed class PanelForm : Form
             Text = "memctl 面板",
             Font = UiKit.Title,
             ForeColor = Palette.Fg,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0)
@@ -470,13 +506,13 @@ internal sealed class PanelForm : Form
             RowCount = 1,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Anchor = AnchorStyles.Right,
             Margin = new Padding(0)
         };
-        _clock = new Label { Text = "—", ForeColor = Palette.Dim, BackColor = Color.White, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(Px(14), 0, 0, 0) };
-        _hostLabel = new Label { Text = "", ForeColor = Palette.Dim, BackColor = Color.White, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(Px(14), 0, 0, 0) };
-        Label tick = new Label { Text = "每秒刷新", ForeColor = Palette.Mute, BackColor = Color.White, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(Px(14), 0, 0, 0) };
+        _clock = new Label { Text = "—", ForeColor = Palette.Dim, BackColor = Palette.Card, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(Px(14), 0, 0, 0) };
+        _hostLabel = new Label { Text = "", ForeColor = Palette.Dim, BackColor = Palette.Card, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(Px(14), 0, 0, 0) };
+        Label tick = new Label { Text = "每秒刷新", ForeColor = Palette.Mute, BackColor = Palette.Card, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(Px(14), 0, 0, 0) };
         meta.Controls.Add(tick, 0, 0);
         meta.Controls.Add(_hostLabel, 1, 0);
         meta.Controls.Add(_clock, 2, 0);
@@ -527,6 +563,19 @@ internal sealed class PanelForm : Form
 
         Card adviceCard = BuildAdviceCard(out _adviceList);
         StackAdd(_stack, adviceCard);
+
+        Card procCard = BuildProcCard(out _procList);
+        StackAdd(_stack, procCard);
+
+        // 基础设置放最后：阈值是"少数人偶尔要调"的东西，不该占掉首屏。
+        // 默认收起，需要时点「展开」。
+        _settings = new SettingsCard(_cfg, OnSettingsApplied);
+        StackAdd(_stack, _settings);
+
+        // 基础设置（路径类）同样默认收起。放在高级设置前面——
+        // 路径比阈值更常用（换盘、装绿色版都要动）。
+        _basics = new BasicsCard(_cfg, OnSettingsApplied);
+        StackAdd(_stack, _basics);
 
         // Fill 的控件要先加到集合里（z-order 最前），最后才分配剩余空间
         Controls.Add(_scroll);
@@ -582,7 +631,7 @@ internal sealed class PanelForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0)
         };
         t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -593,7 +642,7 @@ internal sealed class PanelForm : Form
     {
         Text = text,
         ForeColor = Palette.Fg,
-        BackColor = Color.White,
+        BackColor = Palette.Card,
         AutoSize = true,
         Margin = new Padding(0)
     };
@@ -715,7 +764,7 @@ internal sealed class PanelForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0)
         };
         head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -726,7 +775,7 @@ internal sealed class PanelForm : Form
         {
             Text = caption,
             ForeColor = Palette.Dim,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0)
@@ -753,7 +802,7 @@ internal sealed class PanelForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0)
         };
         // 键列用 AutoSize + 最小宽度，而不是固定像素：
@@ -767,7 +816,7 @@ internal sealed class PanelForm : Form
         {
             Text = key,
             ForeColor = Palette.Mute,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             MinimumSize = new Size(width, 0),
             Anchor = AnchorStyles.Left,
@@ -792,7 +841,7 @@ internal sealed class PanelForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0)
         };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -805,7 +854,7 @@ internal sealed class PanelForm : Form
             Text = "正在读取…",
             Font = UiKit.Strong,       // 只换字重不换字号：阶段名要突出，但不该比正文大
             ForeColor = Palette.Fg,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
             Margin = new Padding(0)
@@ -875,7 +924,7 @@ internal sealed class PanelForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             Margin = new Padding(0)
         };
         for (int i = 0; i < 3; i++) form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
@@ -885,32 +934,37 @@ internal sealed class PanelForm : Form
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             FlatStyle = FlatStyle.Flat,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             ForeColor = Palette.Fg,
             Dock = DockStyle.Top,
-            Margin = new Padding(0, Px(5), Px(10), 0)
+            Margin = new Padding(0, Px(5), Px(10), 0),
+            // 下拉列表是系统画的，不设 OwnerDraw 就会在深色面板里弹出一块白底。
+            DrawMode = DrawMode.OwnerDrawFixed
         };
         foreach (var r in Resolutions) res.Items.Add(r.Label);
         res.SelectedIndex = 0;
+        res.DrawItem += DrawComboItem;
 
         depth = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
             FlatStyle = FlatStyle.Flat,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             ForeColor = Palette.Fg,
             Dock = DockStyle.Top,
-            Margin = new Padding(0, Px(5), Px(10), 0)
+            Margin = new Padding(0, Px(5), Px(10), 0),
+            DrawMode = DrawMode.OwnerDrawFixed
         };
         depth.Items.AddRange(new object[] { "8 bpc（默认，最省）", "16 bpc（每像素翻倍）", "32 bpc（再翻倍）" });
         depth.SelectedIndex = 0;
+        depth.DrawItem += DrawComboItem;
 
         layers = new NumericUpDown
         {
             Minimum = 1,
             Maximum = 500,
             Value = 40,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             ForeColor = Palette.Fg,
             Dock = DockStyle.Top,
             Margin = new Padding(0, Px(5), 0, 0)
@@ -935,7 +989,7 @@ internal sealed class PanelForm : Form
         {
             Text = "单帧 = 宽 × 高 × 位深字节数（精确）；可缓存秒数是量级估算 · 与 memctl budget 同源",
             ForeColor = Palette.Mute,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Margin = new Padding(0)
         };
@@ -948,6 +1002,32 @@ internal sealed class PanelForm : Form
         return card;
     }
 
+    /// <summary>
+    /// 下拉列表项的自绘。ComboBox 的弹出列表由系统绘制，不接管的话
+    /// 会在深色面板里弹出一块白底，与整体割裂。
+    /// 选中项给一点浅底，正文用前景色，字体跟随控件。
+    /// </summary>
+    private static void DrawComboItem(object sender, DrawItemEventArgs e)
+    {
+        ComboBox box = sender as ComboBox;
+        if (box == null || e.Index < 0) return;
+
+        bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+
+        // 选中态用蓝色系的浅底而不是 Track：浅色主题下 Track 和 Card 只差几个
+        // 亮度级，选中项会看不出高亮，等于没有选中反馈。
+        Color back = selected ? Palette.BlueSoft : Palette.Card;
+        Color fore = selected ? Palette.Fg : Palette.Dim;
+
+        using (SolidBrush b = new SolidBrush(back))
+            e.Graphics.FillRectangle(b, e.Bounds);
+
+        string text = box.Items[e.Index]?.ToString() ?? "";
+        TextRenderer.DrawText(e.Graphics, text, box.Font,
+            new Rectangle(e.Bounds.X + 4, e.Bounds.Y, e.Bounds.Width - 8, e.Bounds.Height),
+            fore, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+    }
+
     private void AddField(TableLayoutPanel form, int col, string caption, Control input)
     {
         TableLayoutPanel cell = Stack();
@@ -955,7 +1035,7 @@ internal sealed class PanelForm : Form
         {
             Text = caption,
             ForeColor = Palette.Dim,
-            BackColor = Color.White,
+            BackColor = Palette.Card,
             AutoSize = true,
             Margin = new Padding(0)
         };
@@ -965,9 +1045,36 @@ internal sealed class PanelForm : Form
         form.Controls.Add(cell, col, 0);
     }
 
+    /// <summary>
+    /// 高级设置保存后的回调。
+    ///
+    /// 阈值改完要立刻影响判定。托盘持有的 Governor 与面板持有的是同一个 Config 实例，
+    /// 而 PhaseMachine 构造时拿的是 cfg.Phase 的引用——所以改属性就够，不用重建状态机。
+    /// 但保护模式的边沿触发器记着旧档位，得重置一下，否则改完阈值后
+    /// 要等下一次越过新阈值才会重新提示。
+    /// </summary>
+    private void OnSettingsApplied()
+    {
+        _onConfigChanged?.Invoke();
+        _settings.Reload();
+        _basics.RefreshFromConfig();
+    }
+
     private Card BuildAdviceCard(out TableLayoutPanel list)
     {
         Card card = new Card("建议");
+        list = Stack();
+        card.Add(list);
+        return card;
+    }
+
+    /// <summary>
+    /// 进程内存榜。同名进程合并成一行并标出份数——
+    /// AE 单开就是十几个子进程，逐个列出来反而看不出谁在占内存。
+    /// </summary>
+    private Card BuildProcCard(out TableLayoutPanel list)
+    {
+        Card card = new Card("内存占用前 8");
         list = Stack();
         card.Add(list);
         return card;
@@ -1053,7 +1160,7 @@ internal sealed class PanelForm : Form
             prefs = _prefs;
         }
 
-        return UiState.Build(_cfg, o.Sample, o.Phase, g, notices, prefs);
+        return UiState.Build(_cfg, o.Sample, o.Phase, g, notices, prefs, o.Readings);
     }
 
     /// <summary>
@@ -1071,17 +1178,21 @@ internal sealed class PanelForm : Form
     {
         try
         {
-            GuardReport guard = Guard.Run(_cfg);
+            // 复用托盘后台线程这一轮的采样与体检结果，不再单独重采一遍
+            Outcome o = _latest?.Invoke();
+            Snapshot snap = o?.Sample?.System;
+            GpuSample gpu = o?.Sample?.Gpu;
+
+            GuardReport guard = Guard.Run(_cfg, snap, gpu);
 
             AEPrefs prefs = null;
             try { prefs = AEPrefs.Find(_cfg); }
             catch { }
 
             List<ActionRecord> notices = null;
-            Outcome o = _latest?.Invoke();
             if (o?.Sample != null)
             {
-                try { notices = Preflight.Check(_cfg, o.Sample, o.Sample.AfterFX, prefs); }
+                try { notices = Preflight.Check(_cfg, o.Sample, o.Sample.AfterFX, prefs, guard); }
                 catch { }
             }
 
@@ -1164,6 +1275,89 @@ internal sealed class PanelForm : Form
         RenderGuard(st.Guard);
         RenderBudget();
         RenderAdvice(st.Advice);
+        RenderProcs(st.Procs);
+    }
+
+    /// <summary>
+    /// 进程内存榜。内容变化时才重建控件，避免每秒闪一次。
+    /// </summary>
+    private void RenderProcs(List<UiProc> procs)
+    {
+        string sig = string.Join("\n", (procs ?? new List<UiProc>()).Select(p =>
+            p.Name + "|" + p.WorkingSetMB.ToString("F0") + "|" + p.Count + "|" + p.IsEditor));
+        if (sig == _procShown) return;
+        _procShown = sig;
+
+        _procList.SuspendLayout();
+        ClearRows(_procList);
+
+        if (procs == null || procs.Count == 0)
+        {
+            WrapLabel empty = new WrapLabel("没有采样到进程。", Palette.Mute);
+            Track(empty);
+            StackAdd(_procList, empty);
+        }
+        else
+        {
+            foreach (UiProc p in procs)
+            {
+                TableLayoutPanel row = new TableLayoutPanel
+                {
+                    ColumnCount = 3,
+                    RowCount = 1,
+                    Dock = DockStyle.Top,
+                    AutoSize = true,
+                    AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                    BackColor = Palette.Card,
+                    Margin = new Padding(0)
+                };
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+                Label name = new Label
+                {
+                    Text = p.Count > 1 ? $"{p.Name} × {p.Count}" : p.Name,
+                    ForeColor = p.IsEditor ? Palette.Fg : Palette.Dim,
+                    Font = p.IsEditor ? UiKit.Strong : UiKit.Base,
+                    BackColor = Palette.Card,
+                    AutoSize = true,
+                    Anchor = AnchorStyles.Left,
+                    Margin = new Padding(0)
+                };
+
+                Label priv = new Label
+                {
+                    Text = $"私有 {p.PrivateMB:F0} MB",
+                    ForeColor = Palette.Mute,
+                    BackColor = Palette.Card,
+                    AutoSize = true,
+                    Anchor = AnchorStyles.Right,
+                    Margin = new Padding(Px(12), 0, 0, 0)
+                };
+
+                Label ws = new Label
+                {
+                    Text = $"{p.WorkingSetMB:F0} MB",
+                    ForeColor = Palette.Dim,
+                    BackColor = Palette.Card,
+                    AutoSize = true,
+                    Anchor = AnchorStyles.Right,
+                    Margin = new Padding(Px(16), 0, 0, 0)
+                };
+
+                row.Controls.Add(name, 0, 0);
+                row.Controls.Add(priv, 1, 0);
+                row.Controls.Add(ws, 2, 0);
+                StackAdd(_procList, row, 0, Px(4));
+            }
+        }
+
+        _procList.ResumeLayout(true);
+        _procList.Parent?.PerformLayout();
+        _stack.PerformLayout();
+        FitWraps();
     }
 
     private static Color PhaseColor(string key) => key switch
@@ -1213,7 +1407,7 @@ internal sealed class PanelForm : Form
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                BackColor = Color.White,
+                BackColor = Palette.Card,
                 Margin = new Padding(0)
             };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1233,7 +1427,7 @@ internal sealed class PanelForm : Form
             {
                 Text = it.TitleText,
                 ForeColor = Palette.Fg,
-                BackColor = Color.White,
+                BackColor = Palette.Card,
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
                 Margin = new Padding(0, 0, 0, Px(2))
@@ -1299,7 +1493,7 @@ internal sealed class PanelForm : Form
                     Dock = DockStyle.Top,
                     AutoSize = true,
                     AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                    BackColor = Color.White,
+                    BackColor = Palette.Card,
                     Margin = new Padding(0)
                 };
                 row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Px(18)));
@@ -1310,7 +1504,7 @@ internal sealed class PanelForm : Form
                 {
                     Text = (i + 1) + ".",
                     ForeColor = Palette.Mute,
-                    BackColor = Color.White,
+                    BackColor = Palette.Card,
                     AutoSize = true,
                     Anchor = AnchorStyles.Left | AnchorStyles.Top,
                     Margin = new Padding(0)

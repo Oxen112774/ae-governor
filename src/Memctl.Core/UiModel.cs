@@ -144,6 +144,19 @@ public sealed class UiGuard
 }
 
 /// <summary>
+/// 一个进程的内存占用。面板上的"内存占用榜"用它。
+/// </summary>
+public sealed class UiProc
+{
+    public string Name;
+    public double WorkingSetMB;
+    public double PrivateMB;
+    public int Count;
+    /// <summary>是不是剪辑软件（AE / 剪映 / PR 等）。</summary>
+    public bool IsEditor;
+}
+
+/// <summary>
 /// 面板一屏读数。
 ///
 /// 纯数据拼装：不碰网络、不碰控件、不写文件，所以自检可以喂合成样本直接断言。
@@ -162,8 +175,22 @@ public sealed class UiState
     public List<string> Advice = new List<string>();
     public List<string> Notes = new List<string>();
 
+    /// <summary>按常驻内存排的进程榜。</summary>
+    public List<UiProc> Procs = new List<UiProc>();
+
+    /// <summary>最近一轮执行过的动作。</summary>
+    public List<string> RecentActions = new List<string>();
+
     public static UiState Build(Config cfg, Sample s, Phase phase, GuardReport guard,
         List<ActionRecord> notices, AEPrefs prefs)
+        => Build(cfg, s, phase, guard, notices, prefs, null);
+
+    /// <summary>
+    /// 拼一屏读数。readings 传进来时直接复用，不再自己算一遍保护读数——
+    /// 那里面有 DriveInfo 查询，面板每秒刷新一次，重复查盘就是重复的 IO。
+    /// </summary>
+    public static UiState Build(Config cfg, Sample s, Phase phase, GuardReport guard,
+        List<ActionRecord> notices, AEPrefs prefs, List<PressureReading> readings)
     {
         Snapshot sys = s.System;
         PhasePolicy pol = PolicyTable.For(cfg.Intent, phase);
@@ -215,7 +242,8 @@ public sealed class UiState
         st.Notes = b.Notes;
 
         // 保护模式读数与建议（纯函数，不依赖边沿触发；面板每秒重算也只读不写）
-        st.Pressure = Protect.Read(cfg, s, prefs);
+        // readings 复用调用方已经算好的结果，避免重复的磁盘查询。
+        st.Pressure = readings ?? Protect.Read(cfg, s, prefs);
         List<ProtectAdvice> protect = Protect.Evaluate(cfg, s, prefs, st.Pressure);
 
         // 建议按收益排序：阻断项 → 保护建议 → 致命/警告体检项 → 预算动作（Budget.Actions 本身就是收益序）
@@ -232,7 +260,39 @@ public sealed class UiState
         }
         st.Advice.AddRange(b.Actions);
 
+        // 进程内存榜：同名进程合并统计（AE 会开一堆子进程）
+        st.Procs = BuildProcs(s);
+
         return st;
+    }
+
+    /// <summary>
+    /// 按常驻内存排序的进程榜。同名进程合并成一个条目并记份数——
+    /// AE 单开就是十几个进程，逐个列出来没有信息量。
+    /// </summary>
+    private static List<UiProc> BuildProcs(Sample s)
+    {
+        List<UiProc> list = new List<UiProc>();
+        if (s?.Procs == null) return list;
+
+        Dictionary<string, UiProc> byName = new Dictionary<string, UiProc>(StringComparer.OrdinalIgnoreCase);
+        foreach (ProcEntry p in s.Procs)
+        {
+            if (p == null || string.IsNullOrEmpty(p.Name)) continue;
+            if (!byName.TryGetValue(p.Name, out UiProc u))
+            {
+                u = new UiProc { Name = p.Name, IsEditor = p.IsEditor };
+                byName[p.Name] = u;
+            }
+            u.Count++;
+            u.WorkingSetMB += p.WorkingSetMB;
+            u.PrivateMB += p.PrivateMB;
+        }
+
+        foreach (UiProc u in byName.Values) list.Add(u);
+        list.Sort((a, b) => b.WorkingSetMB.CompareTo(a.WorkingSetMB));
+        if (list.Count > 8) list.RemoveRange(8, list.Count - 8);
+        return list;
     }
 
     private static UiAe BuildAe(Config cfg, Sample s, AEPrefs prefs, GuardReport guard)
@@ -352,4 +412,59 @@ public static class PanelLayout
         int h = Math.Max(MinHeight, Math.Min(height, Math.Max(MinHeight, maxHeight)));
         return (w, h);
     }
+}
+
+/// <summary>
+/// 迷你悬浮窗的布局约定。
+///
+/// 和 PanelLayout 一个道理：把坐标约定提到 Core，自检才能不开窗口就验证
+/// 「各块不重叠」「进度条留得下宽度」。这些值如果只写在窗体里，
+/// 改布局时自检不会跟着变，等于没有覆盖。
+/// </summary>
+public static class MiniLayout
+{
+    public const int Width = 210;
+    public const int Height = 64;
+
+    /// <summary>内边距。</summary>
+    public const int Pad = 12;
+
+    /// <summary>阶段圆点的直径。</summary>
+    public const int DotSize = 8;
+
+    /// <summary>进度条左端（x）。</summary>
+    public const int BarX = Pad + 30 + 46;
+
+    /// <summary>进度条宽度。留不够就看不出比例了。</summary>
+    public const int BarWidth = Width - BarX - Pad - 52;
+
+    /// <summary>进度条高度。</summary>
+    public const int BarHeight = 5;
+
+    /// <summary>进度条顶边（y）。</summary>
+    public const int BarY = 36;
+
+    /// <summary>「可用」标签左端（x）。</summary>
+    public const int AvailLabelX = Width - Pad - 52;
+
+    /// <summary>「可用」数值左端（x）。</summary>
+    public const int AvailValueX = Width - Pad - 30;
+
+    /// <summary>提交标签左端（x）。</summary>
+    public const int CommitLabelX = Pad;
+
+    /// <summary>百分比左端（x）。</summary>
+    public const int CommitValueX = Pad + 30;
+
+    /// <summary>百分比区域宽度。</summary>
+    public const int CommitValueWidth = 44;
+
+    /// <summary>圆角半径。</summary>
+    public const int CornerRadius = 10;
+
+    /// <summary>贴边时离屏幕边缘的距离。</summary>
+    public const int EdgeMargin = 6;
+
+    /// <summary>默认位置离屏幕边缘的距离。</summary>
+    public const int DefaultMargin = 12;
 }
